@@ -4,6 +4,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableIntStateOf
 import app.zmby.data.SourceFeature
 import app.zmby.ui.userMessage
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -82,7 +84,6 @@ import app.zmby.media.versionBadges
 import app.zmby.media.DiscFormat
 import app.zmby.media.discFormat
 import app.zmby.media.supportsBluRayMenu
-import app.zmby.media.discBadge
 import app.zmby.media.versionOrder
 import app.zmby.media.versionTitle
 import app.zmby.playback.TrackChoice
@@ -93,7 +94,7 @@ import app.zmby.ui.components.BackdropLayer
 import app.zmby.ui.components.BackdropProvider
 import app.zmby.ui.components.Badge
 import app.zmby.ui.components.Focusable
-import app.zmby.ui.components.GlassButton
+import app.zmby.ui.components.Icon
 import app.zmby.ui.components.KeyCap
 import app.zmby.ui.components.StatusPill
 import app.zmby.ui.components.Glyph
@@ -492,55 +493,93 @@ private fun ServerVersionCard(
                     .focusProperties { onExit = { if (requestedFocusDirection == FocusDirection.Down) cancelFocusChange() } }
                     .focusGroup(), contentPadding = PaddingValues(4.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     items(group.versions, key = { it.key }, contentType = { "version" }) { v ->
-                        val mark = marks(v)
-                        val disc = discFormat(v.source) ?: knownDiscs[v.key]
-                        SelectableRow(
-                            onClick = { onClick(v) },
-                            modifier = entry?.invoke(v)?.let { Modifier.focusRequester(it) } ?: Modifier,
-                            tile = true,
-                            // Below the wanted resolution with 「没有时接受更低分辨率」 off: dimmed, still playable.
-                            dimmed = mark.belowResolution,
-                            selected = isSelected(v),
-                            // 已选 is a 2 px white inner ring, focus the white fill (SeriesVersions.dc.html).
-                            showCheck = false,
-                            selectedRing = true,
-                            padding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
-                            onFocus = { onFocusVersion(v) },
-                            label = "${server.name} ${versionTitle(v.source)}",
-                            focusKey = "version:${v.key}",
-                            animateFocus = true,
-                        ) {
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                        Text(versionTitle(v.source), fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                                        if (isDefault(v)) Badge("默认", fill = true)
-                                        disc?.let { Badge(it.badge, fill = true) }
-                                        if (mark.imax) Badge("IMAX", fill = true)
-                                    }
-                                    formatSize(v.source.size)?.let { Text(it, fontSize = 17.sp, color = secondaryText()) }
-                                }
-                                val badges = remember(v.source) { versionBadges(v.source) }
-                                if (badges.isNotEmpty()) {
-                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        badges.forEach { Badge(it) }
-                                    }
-                                }
-                                if (mark.overCap) Text("超过码率上限", fontSize = 15.sp, color = secondaryText(), maxLines = 1)
-                                sourceNumberNote(v)?.let { Text(it, fontSize = 15.sp, color = secondaryText(), maxLines = 2, overflow = TextOverflow.Ellipsis) }
-                            }
-                        }
-                        if (isSelected(v) && disc.supportsBluRayMenu()) {
-                            Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                GlassButton("播放正片", { onPlayDisc(v, false) }, glyph = Glyph.Play)
-                                GlassButton("蓝光导航", { onPlayDisc(v, true) })
-                            }
-                        }
+                        VersionTile(
+                            v, marks(v), discFormat(v.source) ?: knownDiscs[v.key], isSelected(v), isDefault(v),
+                            entry = entry?.invoke(v), onFocus = { onFocusVersion(v) },
+                            onClick = { onClick(v) }, onMenu = { onPlayDisc(v, true) },
+                        )
                     }
                 }
             }
             ListScrollIndicator(rows)
         }
+    }
+}
+
+/** Keep the primary focus node when a selected version opens its playback actions, including after a probe. */
+@Composable
+private fun VersionTile(
+    v: Version, mark: VersionMarks, disc: DiscFormat?, selected: Boolean, isDefault: Boolean,
+    entry: FocusRequester?, onFocus: () -> Unit, onClick: () -> Unit, onMenu: () -> Unit,
+) {
+    val expanded = selected && disc.supportsBluRayMenu()
+    val shape = RoundedCornerShape(18.dp)
+    val frame = if (expanded) Modifier
+        .alpha(if (mark.belowResolution) 0.58f else 1f)
+        .background(Z.tile, shape)
+        .border(2.dp, Color.White.copy(alpha = 0.7f), shape)
+        .padding(horizontal = 6.dp, vertical = 4.dp) else Modifier
+    Column(Modifier.fillMaxWidth().then(frame)) {
+        if (expanded) {
+            VersionMetadata(v, mark, disc, isDefault, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp))
+            Spacer(Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.15f)))
+            Spacer(Modifier.height(4.dp))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            val versionLabel = "${v.server.name} ${versionTitle(v.source)}"
+            SelectableRow(
+                onClick = onClick, modifier = Modifier.weight(1f).then(entry?.let { Modifier.focusRequester(it) } ?: Modifier),
+                tile = !expanded, selected = selected && !expanded, selectedRing = true, showCheck = false,
+                dimmed = !expanded && mark.belowResolution, radius = if (expanded) 9.dp else 18.dp,
+                padding = if (expanded) PaddingValues(0.dp) else PaddingValues(horizontal = 18.dp, vertical = 14.dp),
+                label = if (expanded) "$versionLabel 播放正片" else versionLabel,
+                focusKey = "version:${v.key}", onFocus = onFocus, animateFocus = true,
+            ) {
+                if (expanded) DiscActionLabel(Glyph.Play, "播放正片")
+                else VersionMetadata(v, mark, disc, isDefault, Modifier.weight(1f))
+            }
+            if (expanded) {
+                Spacer(Modifier.width(1.dp).height(18.dp).background(Color.White.copy(alpha = 0.22f)))
+                SelectableRow(
+                    onClick = onMenu, modifier = Modifier.weight(1f), showCheck = false, radius = 9.dp,
+                    padding = PaddingValues(0.dp), label = "$versionLabel 蓝光导航",
+                    focusKey = "version-menu:${v.key}", onFocus = onFocus, animateFocus = true,
+                ) { DiscActionLabel(Glyph.Disc, "蓝光导航") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiscActionLabel(glyph: Glyph, text: String) {
+    Row(Modifier.fillMaxWidth().height(46.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(9.dp, Alignment.CenterHorizontally)) {
+        Icon(glyph, size = 20.dp)
+        Text(text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun VersionMetadata(v: Version, mark: VersionMarks, disc: DiscFormat?, isDefault: Boolean, modifier: Modifier) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(versionTitle(v.source), fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                if (isDefault) Badge("默认", fill = true)
+                disc?.let { Badge(it.badge, fill = true) }
+                if (mark.imax) Badge("IMAX", fill = true)
+            }
+            formatSize(v.source.size)?.let { Text(it, fontSize = 17.sp, color = secondaryText()) }
+        }
+        val badges = remember(v.source) { versionBadges(v.source) }
+        if (badges.isNotEmpty()) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                badges.forEach { Badge(it) }
+            }
+        }
+        if (mark.overCap) Text("超过码率上限", fontSize = 15.sp, color = secondaryText(), maxLines = 1)
+        sourceNumberNote(v)?.let { Text(it, fontSize = 15.sp, color = secondaryText(), maxLines = 2, overflow = TextOverflow.Ellipsis) }
     }
 }
 

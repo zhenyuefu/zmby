@@ -21,6 +21,7 @@ import androidx.tv.material3.LocalContentColor
  */
 enum class Glyph(val path: String, val filled: Boolean = false) {
     Play("M7 4.5v15l12-7.5z", filled = true),
+    Disc("M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0M6.5 12a5.5 5.5 0 0 1 5.5-5.5M17.5 12a5.5 5.5 0 0 1-5.5 5.5"),
     Plus("M12 5v14M5 12h14"),
     Check("M5 12.5l4.5 4.5L19 7.5"),
     Search("M18 11a7 7 0 1 1-14 0a7 7 0 1 1 14 0M20 20l-3.5-3.5"),
