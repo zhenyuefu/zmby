@@ -1,6 +1,5 @@
 package app.zmby.playback
 
-import app.zmby.log.Redactor
 import app.zmby.log.ZLog
 import app.zmby.net.HttpExchange
 import app.zmby.net.MiniHttpServer
@@ -69,7 +68,7 @@ class StreamRelay(
         val id = ByteArray(8).also(random::nextBytes).joinToString("") { "%02x".format(it) }
         synchronized(sessions) { sessions[id] = RelaySession(upstream, agent) }
         val name = fileName?.replace(Regex("[^\\w.\\-]"), "_")?.takeIf { it.isNotBlank() } ?: "stream"
-        ZLog.i(TAG, "relay $id for $upstream on port $port")
+        ZLog.i(TAG, "relay $id on port $port")
         return "http://127.0.0.1:$port/r/$id/$name"
     }
 
@@ -137,7 +136,7 @@ class StreamRelay(
             } } finally { untrack(call) }
             ZLog.i(
                 TAG,
-                "resolve ($why): ${if (t.redirected) "302 -> ${Redactor.linkShape(t.url)}" else "no redirect"}" +
+                "resolve ($why): ${if (t.redirected) "302" else "no redirect"}" +
                     "${t.expiresAt?.let { " valid ${(it - now()) / 1000}s" } ?: ""} in ${(System.nanoTime() - started) / 1_000_000}ms",
             )
             target = t
@@ -159,7 +158,7 @@ class StreamRelay(
             var target = try {
                 session.current()
             } catch (e: IOException) {
-                ZLog.w(TAG, "cannot resolve stream: $e")
+                ZLog.w(TAG, "cannot resolve stream: ${e.javaClass.simpleName}")
                 return ex.sendText(502, "cannot resolve stream\n")
             }
             var response = open(session, opened, target, range?.let { "bytes=${it.first}-${it.second ?: ""}" })
@@ -218,7 +217,7 @@ class StreamRelay(
         return try {
             call.execute().also { calls[it] = call }
         } catch (e: IOException) {
-            ZLog.w(TAG, "open ${Redactor.linkShape(target.url)} failed: $e")
+            ZLog.w(TAG, "relay request failed: ${e.javaClass.simpleName}")
             null
         }
     }
@@ -235,7 +234,7 @@ class StreamRelay(
                     input.read(buf)
                 } catch (e: IOException) {
                     // Upstream broke off; the caller resumes if the range is not complete.
-                    ZLog.d(TAG, "upstream read failed after $total bytes: $e")
+                    ZLog.d(TAG, "upstream read failed after $total bytes: ${e.javaClass.simpleName}")
                     return total
                 }
                 if (n < 0) return total

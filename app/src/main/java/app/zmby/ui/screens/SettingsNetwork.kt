@@ -10,6 +10,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.Text
+import app.zmby.data.InputField
+import app.zmby.update.DownloadMirror
 import app.zmby.log.ZLog
 import app.zmby.net.ProxyAddress
 import app.zmby.net.ProxyApi
@@ -66,6 +68,14 @@ internal fun NetworkSettings() {
             ToggleSetting(api.label, on, { settings.proxyApis.set(ProxyApi.store(if (on) apis - api else apis + api)) },
                 sub = api.sub, dimmed = note != null, focusKey = "proxy-api:${api.name}")
         }
+    }
+    val mirror by settings.updateMirror.flow.collectAsStateWithLifecycle()
+    SettingsGroup("GitHub 下载加速") {
+        TextSetting("加速域名", mirror, InputField.UpdateMirror, save = { value ->
+            DownloadMirror.error(value) ?: run { settings.updateMirror.set(value); null }
+        }, type = KeyboardType.Uri, mono = true, placeholder = "留空使用 GitHub 官方下载",
+            presets = DownloadMirror.presets,
+            display = { it.removePrefix("https://").ifEmpty { "GitHub 官方" } })
     }
     SettingsGroup("使用代理的服务器线路") {
         if (servers.isEmpty()) ValueSetting("还没有服务器", null)

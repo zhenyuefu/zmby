@@ -27,21 +27,59 @@ fun qualityTier(source: MediaSourceInfo): QualityTier {
     }
 }
 
-fun isDiscImage(source: MediaSourceInfo): Boolean {
-    return discBadge(source) != null
+enum class DiscFormat(val badge: String) {
+    Iso("原盘 ISO"), BluRay("原盘 Blu-ray"), Dvd("原盘 DVD"),
 }
 
-/** Keep the container (ISO) distinct from Blu-ray/DVD directory structures. */
-fun discBadge(source: MediaSourceInfo): String? {
-    val types = listOfNotNull(source.container, source.videoType).map { it.trim().lowercase(Locale.ROOT) }
-    val path = source.path.orEmpty().replace('\\', '/').lowercase(Locale.ROOT)
+/** Look only at the file path. Query parameters on signed links can contain unrelated file names. */
+fun discPathFormat(value: String?): DiscFormat? {
+    val raw = value?.substringBefore('?')?.substringBefore('#') ?: return null
+    val path = (runCatching { java.net.URI(raw).path }.getOrNull() ?: raw).replace('\\', '/').lowercase(Locale.ROOT)
+        .removeSuffix(".strm").trimEnd('/')
     return when {
-        "iso" in types || path.endsWith(".iso") -> "原盘 ISO"
-        types.any { it in setOf("bluray", "blu-ray", "bdmv") } || path.endsWith(".bdmv") -> "原盘 Blu-ray"
-        "dvd" in types || path.endsWith("/video_ts.ifo") -> "原盘 DVD"
+        path.endsWith(".iso") || path.endsWith(".blurayiso") -> DiscFormat.Iso
+        path.endsWith("/video_ts.ifo") || path.endsWith("/video_ts") -> DiscFormat.Dvd
+        path.endsWith(".bdmv") || path.endsWith("/bdmv") -> DiscFormat.BluRay
         else -> null
     }
 }
+
+fun discFormat(source: MediaSourceInfo): DiscFormat? {
+    val container = source.container.orEmpty().substringBefore(',').trim().lowercase(Locale.ROOT)
+    val type = source.videoType.orEmpty().trim().lowercase(Locale.ROOT)
+    val path = discPathFormat(source.path)
+    return when {
+        type == "dvd" || container == "dvd" || source.isoType.equals("Dvd", true) || path == DiscFormat.Dvd -> DiscFormat.Dvd
+        source.isoType.equals("BluRay", true) || container in ISO_TYPES || type in ISO_TYPES -> DiscFormat.Iso
+        path != null -> path
+        else -> discPathFormat(source.name) ?: discPathFormat(source.directStreamUrl)
+            ?: DiscFormat.BluRay.takeIf { type in BLURAY_TYPES || container in BLURAY_TYPES }
+    }
+}
+
+private val ISO_TYPES = setOf("iso", "blurayiso")
+private val BLURAY_TYPES = setOf("bluray", "blu-ray", "bdmv")
+
+fun MediaSourceInfo.needsDiscProbe(): Boolean = container.isNullOrBlank() || container.equals("strm", true) ||
+    path?.substringBefore('?')?.endsWith(".strm", true) == true
+
+fun displayPath(value: String?): String? {
+    val path = value?.substringBefore('?')?.substringBefore('#') ?: return null
+    return if (path.contains("://")) path.substringAfter("://").substringAfter('/', "").substringAfterLast('/').ifBlank { null } else path
+}
+
+/** Keep the format hint, never the playback URL, in display caches. Playback fetches a fresh URL. */
+fun MediaSourceInfo.forDisplayCache(): MediaSourceInfo {
+    val cachedType = discFormat(this)?.name ?: videoType
+    return copy(name = displayPath(name), path = displayPath(path), videoType = cachedType, directStreamUrl = null,
+        mediaStreams = mediaStreams.map { it.copy(path = displayPath(it.path), deliveryUrl = null) })
+}
+
+fun isDiscImage(source: MediaSourceInfo): Boolean = discFormat(source) != null
+
+fun DiscFormat?.supportsBluRayMenu(): Boolean = this == DiscFormat.Iso || this == DiscFormat.BluRay
+
+fun discBadge(source: MediaSourceInfo): String? = discFormat(source)?.badge
 
 private val RELEASE_TAGS = listOf(
     "REMUX" to Regex("(?i)remux"),

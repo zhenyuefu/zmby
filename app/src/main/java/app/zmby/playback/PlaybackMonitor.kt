@@ -1,5 +1,6 @@
 package app.zmby.playback
 
+import app.zmby.media.DiscFormat
 import app.zmby.log.ZLog
 import app.zmby.zidoo.PlayerStatusSource
 import app.zmby.zidoo.ZidooResult
@@ -49,7 +50,14 @@ data class MonitorConfig(
     val reportIntervalMs: Long = 10_000,
     /** Re-seek after startup only if the player opened further away than this from the requested start. */
     val seekToleranceMs: Long = 10_000,
-)
+    val bluRayMenu: Boolean = false,
+) {
+    companion object {
+        fun forDisc(disc: DiscFormat?, bluRayMenu: Boolean = false): MonitorConfig =
+            if (disc != null) MonitorConfig(startupTimeoutMs = 180_000, bluRayMenu = bluRayMenu)
+            else MonitorConfig()
+    }
+}
 
 /**
  * Follows one Zidoo playback through the player's HTTP API and reports it to the server.
@@ -114,9 +122,10 @@ class PlaybackMonitor(
                 lastReport = now()
             }
             val status = player.status() ?: continue
+            if (!isFeatureDuration(status.durationMs)) continue
             if (fileKey != null && status.fileKey != null && status.fileKey != fileKey) {
                 // The player moved on to another file; it is no longer ours to report.
-                ZLog.w(TAG, "player opened another file (${status.fileKey}); stop following")
+                ZLog.w(TAG, "player opened another file; stop following")
                 overlay?.onLost()
                 return
             }
@@ -175,13 +184,13 @@ class PlaybackMonitor(
 
     private suspend fun awaitStartup(): Boolean {
         val deadline = now() + config.startupTimeoutMs
-        while (!finished && now() < deadline) {
+        while (!finished && (config.bluRayMenu || now() < deadline)) {
             val status = player.status()
-            if (status != null && acceptsStatus(status)) {
+            if (status != null && acceptsStatus(status) && isFeatureDuration(status.durationMs)) {
                 fileKey = status.fileKey
                 if (status.durationMs > 0) lastDurationMs = status.durationMs
                 var position = status.positionMs
-                ZLog.i(TAG, "player up: file=${status.fileKey} pos=${position}ms/${status.durationMs}ms")
+                ZLog.i(TAG, "player up: pos=${position}ms/${status.durationMs}ms")
                 if (startPositionMs > 0 && abs(position - startPositionMs) > config.seekToleranceMs) {
                     val ok = player.seekTo(startPositionMs)
                     ZLog.i(TAG, "opened ${position}ms away from requested ${startPositionMs}ms; seek ${if (ok) "ok" else "failed"}")
@@ -204,11 +213,22 @@ class PlaybackMonitor(
         return false
     }
 
+    // The disc can report its intro and language menu as separate 1–20 second videos.
+    private fun isFeatureDuration(durationMs: Long?): Boolean {
+        if (!config.bluRayMenu) return true
+        val minimum = runtimeMs?.takeIf { it > 0 }?.div(2) ?: 30_000L
+        return durationMs != null && durationMs >= minimum
+    }
+
+    private fun featureRuntime(result: ZidooResult?): Long? =
+        runtimeMs?.takeIf { it > 0 } ?: result?.durationMs?.takeIf(::isFeatureDuration) ?: lastDurationMs
+
     /** The local completion decision is available even while a server is draining reports. */
     fun outcome(result: ZidooResult?): PlaybackOutcome {
-        val runtime = runtimeMs?.takeIf { it > 0 } ?: result?.durationMs ?: lastDurationMs
-        val position = resolveFinalPosition(result, lastPositionMs, runtime)
-        return PlaybackOutcome(position, result?.completed == true || (position != null && WatchThreshold.isWatched(position, runtime, watchedPercent)))
+        val runtime = featureRuntime(result)
+        val featureResult = result?.takeIf { isFeatureDuration(it.durationMs) }
+        val position = resolveFinalPosition(featureResult, lastPositionMs, runtime)
+        return PlaybackOutcome(position, featureResult?.completed == true || (position != null && WatchThreshold.isWatched(position, runtime, watchedPercent)))
     }
 
     /**
@@ -219,7 +239,7 @@ class PlaybackMonitor(
         if (finished) return null
         finished = true
         // Unscraped items have no runtime on the server; the player knows the file's duration.
-        val runtime = runtimeMs?.takeIf { it > 0 } ?: result?.durationMs ?: lastDurationMs
+        val runtime = featureRuntime(result)
         val (position, watched) = outcome(result)
         ZLog.i(TAG, "finish result=$result lastPolled=${lastPositionMs}ms runtime=${runtime}ms -> final=${position}ms watched=$watched")
         if (position == null) {

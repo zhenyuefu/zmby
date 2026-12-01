@@ -32,6 +32,23 @@ class PhoneInputTest {
     }
     @After fun close() { session.close(); lan.stop() }
 
+    @Test fun `mirror form prefills public domain and commits only an accepted submission including empty`() {
+        val field = InputField.UpdateMirror
+        val input = InputSession(lan, field, { app.zmby.update.DownloadMirror.error(it) }, { saved += it },
+            initialMirror = "https://mirror.example")
+        try {
+            input.open()
+            val page = call(code = input.code).second
+            assertTrue(page.contains("https://mirror.example</textarea>"))
+            app.zmby.update.DownloadMirror.presets.forEach { assertTrue(page.contains("data-domain=\"$it\"")) }
+            assertTrue(saved.isEmpty())
+            assertTrue(call(code = input.code, body = "invalid/path").second.contains("\"ok\":false"))
+            assertTrue(call(code = input.code, body = "ghfast.top").second.contains("\"ok\":true"))
+            assertTrue(call(code = input.code, body = "").second.contains("\"ok\":true"))
+            assertEquals(listOf("ghfast.top", ""), saved)
+        } finally { input.close() }
+    }
+
     @Test fun `the value is checked, saved once and never logged`() {
         ZLog.sink = { _, _, _ -> }
         session.open()

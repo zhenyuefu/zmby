@@ -24,6 +24,7 @@ import androidx.tv.material3.Text
 import app.zmby.data.ServerItem
 import app.zmby.emby.BaseItemDto
 import app.zmby.log.ZLog
+import app.zmby.playback.MonitorConfig
 import app.zmby.media.episodeCode
 import app.zmby.media.episodeName
 import app.zmby.playback.matchesPlaybackAttempt
@@ -100,6 +101,7 @@ class PlaybackActivity : ComponentActivity() {
     /** Up Next: seconds left before the next episode plays by itself; null when not counting. */
     private val countdown = mutableStateOf<Int?>(null)
     /** 播放失败自动换源: the other versions in default order, and which were tried. */
+    private var bluRayMenu = false
     private var alternates: List<Alternate> = emptyList()
     /** The same film or episode on other servers, as the screen matched it (观看进度回写). */
     private var copies: List<ServerItem> = emptyList()
@@ -152,6 +154,7 @@ class PlaybackActivity : ComponentActivity() {
             }
         }
         // After a recreation the player is already running; just wait for its result.
+        bluRayMenu = intent.getBooleanExtra(EXTRA_BLURAY_MENU, false)
         if (savedInstanceState?.getBoolean(KEY_LAUNCHED) == true) return
         server = intent.getStringExtra(EXTRA_SERVER).orEmpty()
         val tracks = TrackChoice(
@@ -241,6 +244,7 @@ class PlaybackActivity : ComponentActivity() {
         next.value = null
         // A new episode: its own versions are not known here, so nothing to fall back on.
         alternates = emptyList()
+        bluRayMenu = false
         copies = emptyList()
         tried.clear()
         requestedStartMs = ep.resumeMs
@@ -354,6 +358,7 @@ class PlaybackActivity : ComponentActivity() {
                         comments = { danmu.await() },
                         config = danmuLayout,
                     ) else null,
+                    bluRayMenu = bluRayMenu,
                     preferredVersion = if (item.type == "Episode") carriedVersion else null,
                 )
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -430,7 +435,8 @@ class PlaybackActivity : ComponentActivity() {
             } else {
                 ZidooIntents.genericIntent(prepared.launch)
             }
-            val monitor = PlaybackMonitor(app.zidooStatus, prepared.reporter, prepared.startPositionMs, prepared.runtimeMs, percent, skipper = skipper,
+            val monitor = PlaybackMonitor(app.zidooStatus, prepared.reporter, prepared.startPositionMs, prepared.runtimeMs, percent,
+                config = MonitorConfig.forDisc(prepared.disc, bluRayMenu), skipper = skipper,
                 acceptsStatus = { status -> matchesPlaybackAttempt(status, beforeLaunch, prepared.statusPaths) },
                 onStarted = {
                     prepared.selection?.let { selection ->
@@ -468,7 +474,7 @@ class PlaybackActivity : ComponentActivity() {
             ZLog.i(
                 TAG,
                 "launch ${zidoo?.pkg ?: "generic player"} item=${item.id} start=${prepared.startPositionMs}ms " +
-                    "type=${prepared.launch.mimeType} url=${prepared.launch.uri} extras=${prepared.launch.extras.keys}",
+                    "type=${prepared.launch.mimeType} disc=${prepared.disc} extras=${prepared.launch.extras.keys}",
             )
             try {
                 playerLauncher.launch(playerIntent)
@@ -664,6 +670,7 @@ class PlaybackActivity : ComponentActivity() {
         private const val EXTRA_ITEM = "item"
         internal const val RETURN_ITEM = "returned_episode"
         internal const val RETURN_SEASON = "returned_season"
+        private const val EXTRA_BLURAY_MENU = "bluray_menu"
         internal const val EXTRA_SERVER = "server"
         private const val EXTRA_START_MS = "start_ms"
         private const val EXTRA_SOURCE_ID = "media_source_id"
@@ -690,8 +697,9 @@ class PlaybackActivity : ComponentActivity() {
         /** Long enough to read which version it switched to. */
         private const val SWITCH_NOTICE_MS = 1_800L
 
-        fun intent(context: Context, server: String, itemJson: String, startPositionMs: Long, mediaSourceId: String? = null, tracks: TrackChoice = TrackChoice(), alternatesToken: String? = null): Intent =
+        fun intent(context: Context, server: String, itemJson: String, startPositionMs: Long, mediaSourceId: String? = null, tracks: TrackChoice = TrackChoice(), alternatesToken: String? = null, bluRayMenu: Boolean = false): Intent =
             Intent(context, PlaybackActivity::class.java)
+                .putExtra(EXTRA_BLURAY_MENU, bluRayMenu)
                 .putExtra(EXTRA_ALTERNATES, alternatesToken)
                 .putExtra(EXTRA_SERVER, server)
                 .putExtra(EXTRA_ITEM, itemJson)

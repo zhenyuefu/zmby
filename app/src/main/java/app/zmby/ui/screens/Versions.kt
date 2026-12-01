@@ -79,6 +79,9 @@ import app.zmby.media.isProbed
 import app.zmby.media.qualityTier
 import app.zmby.media.subtitleRows
 import app.zmby.media.versionBadges
+import app.zmby.media.DiscFormat
+import app.zmby.media.discFormat
+import app.zmby.media.supportsBluRayMenu
 import app.zmby.media.discBadge
 import app.zmby.media.versionOrder
 import app.zmby.media.versionTitle
@@ -319,7 +322,7 @@ internal fun VersionSection(
     onSelect: (Version) -> Unit,
     /** The focused version while focus is on the cards, null once it leaves them. */
     onPreview: (Version?) -> Unit,
-    onPlay: (Version) -> Unit,
+    onPlay: (Version, Boolean) -> Unit,
     /** Where Down from the cards goes (the first track row), once the cards below show the selected version again. */
     downTarget: FocusRequester? = null,
     /** The block's default element (ui-spec §2.14): the selected version's row, else the first shown. */
@@ -329,6 +332,15 @@ internal fun VersionSection(
 ) {
     val app = LocalContext.current.zmby
     val scope = rememberCoroutineScope()
+    val knownDiscs by app.preparer.discFormats.collectAsStateWithLifecycle()
+    LaunchedEffect(selected?.key, selected?.source, selected?.server?.config?.lineId) {
+        if (selected != null) app.registry.session(selected.server.id)?.let { session ->
+            try {
+                app.preparer.inspectSelectedDisc(session, selected.item.id, selected.source)
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { ZLog.d("Versions", "disc lookup unavailable: ${e.javaClass.simpleName}") }
+        }
+    }
     val versions = state.all
     val tiers = QualityTier.entries.filter { t -> versions.any { it.tier == t } }
     var tier by remember(selected?.tier) { mutableStateOf(selected?.tier ?: tiers.firstOrNull() ?: QualityTier.OTHER) }
@@ -415,7 +427,9 @@ internal fun VersionSection(
                     marks = { state.marks[it.key] ?: VersionMarks() },
                     isSelected = { it.key == selected?.key },
                     onFocusVersion = { v -> onPreview(v) },
-                    onClick = { v -> if (v.key == selected?.key) onPlay(v) else onSelect(v) },
+                    onClick = { v -> if (v.key == selected?.key) onPlay(v, false) else onSelect(v) },
+                    onPlayDisc = onPlay,
+                    knownDiscs = knownDiscs,
                     onLine = { lineId -> app.registry.selectLine(group.server.id, lineId) },
                     modifier = Modifier.width(CARD_WIDTH).height(560.dp),
                 )
@@ -437,6 +451,8 @@ private fun ServerVersionCard(
     isSelected: (Version) -> Boolean,
     onFocusVersion: (Version) -> Unit,
     onClick: (Version) -> Unit,
+    onPlayDisc: (Version, Boolean) -> Unit,
+    knownDiscs: Map<String, DiscFormat>,
     onLine: (String) -> Unit,
     modifier: Modifier,
 ) {
@@ -477,6 +493,7 @@ private fun ServerVersionCard(
                     .focusGroup(), contentPadding = PaddingValues(4.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     items(group.versions, key = { it.key }, contentType = { "version" }) { v ->
                         val mark = marks(v)
+                        val disc = discFormat(v.source) ?: knownDiscs[v.key]
                         SelectableRow(
                             onClick = { onClick(v) },
                             modifier = entry?.invoke(v)?.let { Modifier.focusRequester(it) } ?: Modifier,
@@ -498,7 +515,7 @@ private fun ServerVersionCard(
                                     Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                         Text(versionTitle(v.source), fontSize = 22.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                                         if (isDefault(v)) Badge("默认", fill = true)
-                                        discBadge(v.source)?.let { Badge(it, fill = true) }
+                                        disc?.let { Badge(it.badge, fill = true) }
                                         if (mark.imax) Badge("IMAX", fill = true)
                                     }
                                     formatSize(v.source.size)?.let { Text(it, fontSize = 17.sp, color = secondaryText()) }
@@ -511,6 +528,12 @@ private fun ServerVersionCard(
                                 }
                                 if (mark.overCap) Text("超过码率上限", fontSize = 15.sp, color = secondaryText(), maxLines = 1)
                                 sourceNumberNote(v)?.let { Text(it, fontSize = 15.sp, color = secondaryText(), maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                            }
+                        }
+                        if (isSelected(v) && disc.supportsBluRayMenu()) {
+                            Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                GlassButton("播放正片", { onPlayDisc(v, false) }, glyph = Glyph.Play)
+                                GlassButton("蓝光导航", { onPlayDisc(v, true) })
                             }
                         }
                     }

@@ -25,6 +25,7 @@ enum class ProxyApi(val label: String, val sub: String, internal val domains: Li
     Danmu("弹幕服务器", "弹幕设置里填写的地址", emptyList()),
     Imdb("IMDb", "预告片与评分", listOf("imdb.com", "media-imdb.com", "media-amazon.com", "ssl-images-amazon.com")),
     RottenTomatoes("烂番茄", "评分、预告片与 Wikidata", listOf("rottentomatoes.com", "wikidata.org", "theplatform.com")),
+    GithubUpdate("GitHub 更新", "版本查询、安装包与所选加速域名", listOf("api.github.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")),
     Segments("片段标记", "TheIntroDB · IntroDB · PublicMetaDB", listOf("theintrodb.org", "introdb.app", "publicmetadb.com")),
     ;
 
@@ -108,14 +109,15 @@ data class ProxyPlan(
          */
         fun build(
             kind: ProxyKind, address: String, user: String, password: String,
-            lines: List<String>, apis: Set<ProxyApi>, tmdbBase: String, danmuBase: String,
+            lines: List<String>, apis: Set<ProxyApi>, tmdbBase: String, danmuBase: String, updateMirror: String = "",
         ): ProxyPlan {
             val at = ProxyAddress.parse(address)
             if (kind == ProxyKind.Off || at == null) return Off
             val type = if (kind == ProxyKind.Socks) Proxy.Type.SOCKS else Proxy.Type.HTTP
             // Unresolved: the proxy's name is looked up when a connection is made, never here.
             val proxy = Proxy(type, InetSocketAddress.createUnresolved(at.host, at.port))
-            val typed = listOfNotNull(tmdbBase.takeIf { ProxyApi.Tmdb in apis }, danmuBase.takeIf { ProxyApi.Danmu in apis })
+            val typed = listOfNotNull(tmdbBase.takeIf { ProxyApi.Tmdb in apis }, danmuBase.takeIf { ProxyApi.Danmu in apis },
+                updateMirror.takeIf { ProxyApi.GithubUpdate in apis })
             val origins = (lines + typed).mapNotNull(::originOf).toSet()
             val domains = apis.flatMap { it.domains }.toSet()
             val credentials = if (user.isNotEmpty()) ProxyCredentials(user, password) else null

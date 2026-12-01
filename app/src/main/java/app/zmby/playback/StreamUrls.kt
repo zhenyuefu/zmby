@@ -26,6 +26,24 @@ object StreamUrls {
         if (queryParameter("api_key") != null || queryParameter("X-Emby-Token") != null) this
         else newBuilder().addQueryParameter("api_key", token).build()
 
+    // Only rewrite query parameters whose meaning is known on Emby stream URLs.
+    private val streamParameters = setOf(
+        "api_key", "x-emby-token", "mediasourceid", "playsessionid", "static", "deviceid", "userid",
+        "audiostreamindex", "subtitlestreamindex", "starttimeticks", "tag", "livestreamid", "container",
+    )
+
+    fun canAdjust(baseUrl: String, mediaUrl: String): Boolean {
+        val base = baseUrl.toHttpUrlOrNull() ?: return false
+        val media = mediaUrl.toHttpUrlOrNull() ?: return false
+        return base.scheme == media.scheme && base.host == media.host && base.port == media.port &&
+            media.queryParameterNames.all { it.lowercase() in streamParameters }
+    }
+
+    private fun mediaUrl(baseUrl: String, raw: String, token: String): String? {
+        val url = resolve(baseUrl, raw) ?: return null
+        return if (canAdjust(baseUrl, url.toString())) url.withToken(token).toString() else url.toString()
+    }
+
     /**
      * The MediaSource's `DirectStreamUrl`, preferred over a self-built `/Videos/{id}/stream` URL:
      * it is what the server itself would hand a client, and 302 cloud-drive setups rewrite it.
@@ -33,7 +51,7 @@ object StreamUrls {
      */
     fun direct(baseUrl: String, source: MediaSourceInfo, token: String): String? {
         val raw = source.directStreamUrl?.takeIf { it.isNotBlank() } ?: return null
-        return resolve(baseUrl, raw)?.withToken(token)?.toString()
+        return mediaUrl(baseUrl, raw, token)
     }
 
     /** "/emby" when the URL's path is under the /emby prefix, else "". */
@@ -54,7 +72,7 @@ object StreamUrls {
 
     /** Where an external subtitle stream can be fetched over HTTP. */
     fun subtitle(baseUrl: String, itemId: String, source: MediaSourceInfo, stream: MediaStream, token: String): String? {
-        stream.deliveryUrl?.takeIf { it.isNotBlank() }?.let { raw -> return resolve(baseUrl, raw)?.withToken(token)?.toString() }
+        stream.deliveryUrl?.takeIf { it.isNotBlank() }?.let { raw -> return mediaUrl(baseUrl, raw, token) }
         val ext = subtitleExtension(stream.codec)
         return resolve(baseUrl, "/Videos/$itemId/${source.id}/Subtitles/${stream.index}/Stream.$ext")?.withToken(token)?.toString()
     }

@@ -58,6 +58,10 @@ import kotlinx.coroutines.withContext
 
 /** How a field is checked and where a good value goes (ui-spec §2.13). [server] is for the User-Agent. */
 internal fun ZmbyApp.inputTarget(field: InputField, server: String? = null): Pair<suspend (String) -> String?, (String) -> Unit> = when (field) {
+    InputField.UpdateMirror -> Pair(
+        { app.zmby.update.DownloadMirror.error(it) },
+        { settings.updateMirror.set(it) },
+    )
     InputField.TmdbApiBase -> Pair(
         { v -> app.zmby.catalog.TmdbEndpoint.check(v) },
         { v -> settings.tmdbApiBase.set(v) },
@@ -109,7 +113,7 @@ fun PhoneInputDialog(field: InputField, server: String? = null, onDismiss: () ->
     var generation by remember { mutableIntStateOf(0) }
     val session = remember(generation) {
         val (validate, save) = app.inputTarget(field, server)
-        InputSession(app.lanServer, field, validate, save)
+        InputSession(app.lanServer, field, validate, save, initialMirror = if (field == InputField.UpdateMirror) app.settings.updateMirror.value else "")
     }
     var port by remember(session) { mutableStateOf<Int?>(null) }
     var ip by remember(session) { mutableStateOf<String?>(null) }

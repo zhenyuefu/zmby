@@ -47,6 +47,7 @@ object ZidooPlayer {
         else -> codec.lowercase()
     }
 
+    const val EXTRA_BLURAY_MENU = "isBluray"
     const val EXTRA_TITLE = "title"
     const val EXTRA_FROM_START = "from_start"
     const val EXTRA_POSITION = "position"
@@ -109,10 +110,12 @@ data class ZidooLaunchRequest(
     val externalSubtitles: List<ExternalSubtitle> = emptyList(),
     /** com.zidoo.player: MD5 of the local subtitle file to start with (see [ZidooPlayer.SubtitleDelivery.LocalStrm]). */
     val subtitlePid: String? = null,
+    val bluRayMenu: Boolean = false,
 )
 
 fun buildZidooLaunch(request: ZidooLaunchRequest): ZidooLaunchSpec {
     val extras = linkedMapOf<String, Any>(ZidooPlayer.EXTRA_RETURN_RESULT to true)
+    if (request.bluRayMenu) extras[ZidooPlayer.EXTRA_BLURAY_MENU] = true
     // Always state the start explicitly, otherwise the player applies its own bookmark.
     if (request.startPositionMs > 0) {
         extras[ZidooPlayer.EXTRA_FROM_START] = false
@@ -146,7 +149,7 @@ fun mimeTypeFor(container: String?): String {
     return if (c.isNullOrEmpty() || c in SNIFFED_CONTAINERS) "video/*" else "video/$c"
 }
 
-private val SNIFFED_CONTAINERS = setOf("strm", "iso", "bluray", "dvd", "bdmv")
+private val SNIFFED_CONTAINERS = setOf("strm", "iso", "blurayiso", "bluray", "dvd", "bdmv")
 
 /** What the player hands back through onActivityResult (MX Player result protocol). */
 data class ZidooResult(

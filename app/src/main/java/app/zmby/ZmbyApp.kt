@@ -91,6 +91,8 @@ class ZmbyApp : Application(), ImageLoaderFactory {
      * HttpURLConnection (trailers) as the process default; the system's own choice stays the fallback.
      */
     val proxyRoutes = app.zmby.net.ProxyRoutes(java.net.ProxySelector.getDefault())
+    internal lateinit var updates: app.zmby.update.AppUpdates
+        private set
     lateinit var emby: EmbyClient
         private set
     lateinit var preparer: PlaybackPreparer
@@ -307,6 +309,7 @@ class ZmbyApp : Application(), ImageLoaderFactory {
         catalogCache = app.zmby.catalog.LimitedCatalogCache(store.db, { settings.metadataCacheMb.value * app.zmby.data.CacheLimits.MIB })
         catalogClient = OkHttpClient.Builder().proxySelector(proxyRoutes).proxyAuthenticator(proxyRoutes.okHttpAuthenticator)
             .connectTimeout(8, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).callTimeout(60, TimeUnit.SECONDS).build()
+        updates = app.zmby.update.AppUpdates(this, catalogClient, appScope)
         val catalogHttp = app.zmby.catalog.CatalogHttp(catalogClient,
             catalogCache, { settings.tmdbToken.value },
             tmdbBaseProvider = { debugUrl("debug.zmby.tmdb_base") ?: settings.tmdbApiBase.value },
@@ -422,6 +425,7 @@ class ZmbyApp : Application(), ImageLoaderFactory {
         lines = lineup.flatMap { s -> s.config.lines.filter { it.proxy }.map { it.url } },
         apis = app.zmby.net.ProxyApi.parse(settings.proxyApis.value),
         tmdbBase = settings.tmdbApiBase.value, danmuBase = settings.danmuApiBase.value.trim(),
+        updateMirror = settings.updateMirror.value,
     )
 
     /**
@@ -430,7 +434,7 @@ class ZmbyApp : Application(), ImageLoaderFactory {
      */
     private suspend fun watchProxy() {
         val inputs = listOf(settings.proxyKind.flow, settings.proxyAddress.flow, settings.proxyUser.flow, settings.proxyPassword.flow,
-            settings.proxyApis.flow, settings.tmdbApiBase.flow, settings.danmuApiBase.flow, registry.lineup)
+            settings.proxyApis.flow, settings.tmdbApiBase.flow, settings.danmuApiBase.flow, settings.updateMirror.flow, registry.lineup)
         kotlinx.coroutines.flow.combine(inputs) { proxyPlan(registry.lineup.value) }.collect { plan ->
             ZLog.secret(plan.credentials?.password?.takeIf { it.isNotEmpty() })
             if (proxyRoutes.update(plan)) {

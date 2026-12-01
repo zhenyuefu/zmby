@@ -202,6 +202,7 @@ data class MediaSourceInfo(
     @SerialName("ItemId") val itemId: String? = null,
     /** This version's own chapters, markers included, when the server lists them per source. */
     @SerialName("Chapters") val chapters: List<ChapterInfo> = emptyList(),
+    @SerialName("IsoType") val isoType: String? = null,
 ) {
     /** A search-in-progress response from a compatible server, until its detail lookup completes. */
     val loadingResource: Boolean get() = listOfNotNull(name, fileName).any {

@@ -1,5 +1,8 @@
 package app.zmby.store
 
+import app.zmby.media.displayPath
+import app.zmby.media.forDisplayCache
+
 import app.zmby.data.ServerItem
 import app.zmby.emby.BaseItemDto
 import app.zmby.emby.MediaSourceInfo
@@ -144,7 +147,7 @@ class LocalStore(val db: ZmbyDatabase, private val json: Json, private val clock
     }
 
     /** What a list keeps of an item: no sources or chapters; People only when the list carried them (a person's works). */
-    private fun listForm(item: BaseItemDto) = item.copy(mediaSources = emptyList(), chapters = emptyList())
+    private fun listForm(item: BaseItemDto) = item.copy(path = displayPath(item.path), mediaSources = emptyList(), chapters = emptyList())
 
     suspend fun workKeyOf(server: String, itemId: String): String? = works.instance(server, itemId)?.workKey
 
@@ -179,7 +182,7 @@ class LocalStore(val db: ZmbyDatabase, private val json: Json, private val clock
      */
     suspend fun putDetail(server: String, item: BaseItemDto): String {
         val row = putItems(server, listOf(item)).single()
-        works.upsertInstances(listOf(row.copy(detailJson = json.encodeToString(BaseItemDto.serializer(), item), detailAt = clock())))
+        works.upsertInstances(listOf(row.copy(detailJson = json.encodeToString(BaseItemDto.serializer(), item.copy(path = displayPath(item.path), mediaSources = item.mediaSources.map { it.forDisplayCache() })), detailAt = clock())))
         return row.workKey
     }
 
@@ -199,7 +202,7 @@ class LocalStore(val db: ZmbyDatabase, private val json: Json, private val clock
         versionDao.upsert(listOf(VersionSummary(
             forKey, server, item.id,
             json.encodeToString(BaseItemDto.serializer(), listForm(item)),
-            json.encodeToString(ListSerializer(MediaSourceInfo.serializer()), sources),
+            json.encodeToString(ListSerializer(MediaSourceInfo.serializer()), sources.map { it.forDisplayCache() }),
             reason, possible, clock(),
         )))
     }

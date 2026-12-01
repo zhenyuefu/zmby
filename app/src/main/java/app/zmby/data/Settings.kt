@@ -230,6 +230,8 @@ class Settings(context: Context) {
         normalize = { raw -> app.zmby.net.ProxyAddress.parse(raw)?.toString() ?: "" }))
     val proxyUser = string("proxy_user", "")
     val proxyPassword = string("proxy_password", "")
+    val updateMirror = registered(Pref(prefs, "update_mirror", "", { k, d -> getString(k, d) ?: d }, { k, v -> putString(k, v) },
+        normalize = { app.zmby.update.DownloadMirror.normalize(it).orEmpty() }))
     val proxyApis = registered(Pref(prefs, "proxy_apis", "", { k, d -> getString(k, d) ?: d }, { k, v -> putString(k, v) },
         normalize = { app.zmby.net.ProxyApi.store(app.zmby.net.ProxyApi.parse(it)) }))
 

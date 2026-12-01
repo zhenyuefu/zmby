@@ -447,6 +447,7 @@ private fun About() {
         ValueSetting("版本", appVersion())
         ValueSetting("设备", listOf(Build.MANUFACTURER, Build.MODEL).filter { it.isNotBlank() }.distinct().joinToString(" "))
     }
+    UpdateSettings()
     SettingsGroup("数据来源与致谢") {
         androidx.compose.foundation.Image(androidx.compose.ui.res.painterResource(R.drawable.tmdb_logo), contentDescription = "TMDB", modifier = Modifier.padding(24.dp).width(180.dp).height(24.dp))
         Text("TMDB · https://www.themoviedb.org\nThis product uses the TMDB API but is not endorsed or certified by TMDB.\nBangumi · https://bgm.tv\nbangumi-data/bangumi-data · CC BY 4.0\nIMDb · 预告片与评分 · https://www.imdb.com\nRotten Tomatoes · 烂番茄与爆米花评分 · https://www.rottentomatoes.com\nWikidata · CC0 · https://www.wikidata.org", fontSize = 18.sp, color = Z.textSecondary, modifier = Modifier.padding(24.dp))

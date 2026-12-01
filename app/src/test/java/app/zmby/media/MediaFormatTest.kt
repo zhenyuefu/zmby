@@ -3,6 +3,8 @@ package app.zmby.media
 import app.zmby.emby.MediaSourceInfo
 import app.zmby.emby.MediaStream
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class MediaFormatTest {
@@ -26,6 +28,29 @@ class MediaFormatTest {
         assertEquals(QualityTier.UHD, qualityTier(source("a", path = "/m/Dune.2160p.UHD.iso", container = "iso")))
         assertEquals(QualityTier.FHD, qualityTier(source("b", path = "/m/Dune.1080p.BluRay.iso", container = "iso")))
         assertEquals(QualityTier.OTHER, qualityTier(source("c", path = "/m/Dune.iso", container = "iso")))
+    }
+
+    @Test
+    fun navigationUsesDiscMetadataAndIgnoresRemuxReleaseNames() {
+        assertEquals(DiscFormat.Iso, discFormat(source("a", container = "BluRayISO")))
+        val wrapper = MediaSourceInfo(id = "a", path = "/film.strm")
+        for (hint in listOf(wrapper.copy(name = "电影.iso"), wrapper.copy(path = "film.iso.strm"),
+            wrapper.copy(directStreamUrl = "/disc/image%2Eblurayiso?name=video.mkv"), wrapper.copy(isoType = "BluRay"))) {
+            assertEquals(DiscFormat.Iso, discFormat(hint))
+            assertEquals("原盘 ISO", discBadge(hint.forDisplayCache()))
+            assertEquals(true, discFormat(hint).supportsBluRayMenu())
+        }
+        val ordinary = wrapper.copy(name = "BluRay.REMUX.mkv", directStreamUrl = "/movie.mkv?name=file.iso")
+        assertNull(discFormat(ordinary))
+        val dvd = wrapper.copy(container = "iso", isoType = "Dvd")
+        assertEquals(DiscFormat.Dvd, discFormat(dvd))
+        assertEquals(false, discFormat(dvd).supportsBluRayMenu())
+        val signed = "https://viewer@cdn.example/movie.iso?signature=secret"
+        val cached = wrapper.copy(path = signed, name = signed, directStreamUrl = signed,
+            mediaStreams = listOf(MediaStream(1, path = signed, deliveryUrl = signed))).forDisplayCache()
+        assertEquals("movie.iso", cached.path)
+        assertFalse(cached.toString().contains("secret"))
+
     }
 
     @Test

@@ -1,5 +1,8 @@
 package app.zmby.data
 
+import app.zmby.media.discFormat
+import app.zmby.media.forDisplayCache
+
 import androidx.core.content.edit
 import android.content.Context
 import app.zmby.SessionStore
@@ -69,7 +72,13 @@ internal fun displaySourceAnswer(playback: List<MediaSourceInfo>, detail: List<M
     when {
         playback.isEmpty() -> detail
         playback.all { it.loadingResource } && detail.any { !it.loadingResource } -> detail
-        else -> playback
+        else -> {
+            val byId = detail.associateBy { it.id }
+            playback.map { source ->
+                val hint = byId[source.id]?.let(::discFormat)
+                if (hint != null && discFormat(source) == null) source.copy(videoType = hint.name) else source
+            }
+        }
     }
 
 internal suspend fun resolveDisplaySources(initial: List<MediaSourceInfo>, reload: suspend () -> List<MediaSourceInfo>): List<MediaSourceInfo> {
@@ -522,7 +531,7 @@ class Library(
                 val detail = emby.resourceItem(s, itemId)
                 require(detail.id == itemId) { "片源身份发生变化" }
                 displaySourceAnswer(info(), detail.mediaSources)
-            }
+            }.map { it.forDisplayCache() }
         }
     }
 

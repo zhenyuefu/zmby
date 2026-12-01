@@ -1,6 +1,5 @@
 package app.zmby.playback
 
-import app.zmby.log.Redactor
 import app.zmby.log.ZLog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -29,6 +28,19 @@ data class StreamCheck(
 class StreamProbe(http: OkHttpClient, private val userAgent: String) {
     private val http = http.newBuilder().followRedirects(false).followSslRedirects(false).build()
 
+    private val discClient = http.newBuilder().followRedirects(true).followSslRedirects(true).cache(null)
+        .callTimeout(8, java.util.concurrent.TimeUnit.SECONDS).build()
+
+    /** The final response URL never leaves the live call. Keep only the inferred format. */
+    suspend fun redirectDiscFormat(url: String, agent: String): app.zmby.media.DiscFormat? = withContext(Dispatchers.IO) {
+        val request = Request.Builder().url(url).header("Range", "bytes=0-0").header("User-Agent", agent).build()
+        try {
+            discClient.newCall(request).execute().use { response ->
+                if (response.isSuccessful) app.zmby.media.discPathFormat(response.request.url.encodedPath) else null
+            }
+        } catch (_: java.io.IOException) { null }
+    }
+
     suspend fun probe(url: String, userAgent: String = this.userAgent): ProbeResult? = withContext(Dispatchers.IO) {
         val started = System.nanoTime()
         runCatching {
@@ -37,9 +49,9 @@ class StreamProbe(http: OkHttpClient, private val userAgent: String) {
                 ProbeResult(r.code, r.header("Location")?.let { r.request.url.resolve(it)?.toString() ?: it }, maxAge(r.header("Cache-Control")))
             }
         }.onSuccess {
-            ZLog.d(TAG, "probe $url -> ${it.status}${it.location?.let { l -> " -> ${Redactor.linkShape(l)}" } ?: ""} max-age=${it.maxAgeSeconds} ${(System.nanoTime() - started) / 1_000_000}ms")
+            ZLog.d(TAG, "probe status=${it.status} redirect=${it.isRedirect} max-age=${it.maxAgeSeconds} ${(System.nanoTime() - started) / 1_000_000}ms")
         }.onFailure {
-            ZLog.w(TAG, "probe $url failed: $it")
+            ZLog.w(TAG, "stream probe failed: ${it.javaClass.simpleName}")
         }.getOrNull()
     }
 

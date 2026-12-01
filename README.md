@@ -7,7 +7,7 @@
 <p align="center"><strong>聚合 Emby 片库，用芝杜系统播放器播放。</strong></p>
 
 <p align="center">Android TV · 多服务器聚合 · Zidoo 原生播放</p>
-<p align="center"><a href="https://github.com/zhenyuefu/zmby/releases/tag/v1.0.7">下载 1.0.7</a> · <a href="#快速开始">快速开始</a> · <a href="docs/USAGE.md">使用指南</a> · <a href="docs/DEVELOPMENT.md">开发指南</a></p>
+<p align="center"><a href="https://github.com/zhenyuefu/zmby/releases/tag/v1.1.0">下载 1.1.0</a> · <a href="#快速开始">快速开始</a> · <a href="docs/USAGE.md">使用指南</a> · <a href="docs/DEVELOPMENT.md">开发指南</a></p>
 
 ![zmby 首页：真实媒体库与 TMDB 影视资料](docs/images/home.jpg)
 
@@ -57,6 +57,8 @@ zmby 是面向芝杜（Zidoo）的 Android TV Emby 客户端。把多台服务�
 | 片头片尾跳过、下一集提示 | 设置 → 播放；详情页可查看和调整标记 |
 | 切换参与聚合的服务器 | 设置 → 服务器与来源 |
 | 导出或恢复配置 | 服务器 → 备份与恢复 |
+| 检查、下载并安装新版本 | 设置 → 关于 → 在线更新 |
+| 为更新填写下载加速域名 | 设置 → 网络 → GitHub 下载加速 |
 | 让部分线路或 API 走代理 | 设置 → 网络 |
 | 调整图片、资料缓存 | 设置 → 缓存 |
 

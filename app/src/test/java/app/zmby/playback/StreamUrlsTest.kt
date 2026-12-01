@@ -32,7 +32,7 @@ class StreamUrlsTest {
         assertEquals("https://h/emby/videos/1/original.mkv?api_key=x", StreamUrls.direct("https://h/emby", withPrefix, "tok"))
         // Absolute URLs (some 302 setups) are kept.
         val absolute = MediaSourceInfo(id = "ms", directStreamUrl = "https://cdn.example/f.mkv?sign=s")
-        assertEquals("https://cdn.example/f.mkv?sign=s&api_key=tok", StreamUrls.direct("http://nas", absolute, "tok"))
+        assertEquals("https://cdn.example/f.mkv?sign=s", StreamUrls.direct("http://nas", absolute, "tok"))
         assertNull(StreamUrls.direct("http://nas", MediaSourceInfo(id = "ms"), "tok"))
     }
 

@@ -81,6 +81,7 @@ internal fun TextSetting(
     mono: Boolean = false,
     secret: Boolean = false,
     placeholder: String = "",
+    presets: List<String> = emptyList(),
     /** Shown instead of [value] (an address without its scheme). */
     display: (String) -> String = { it },
 ) {
@@ -93,101 +94,107 @@ internal fun TextSetting(
         awaitFrame()
         runCatching { inputButton.requestFocus() }
     }
-    if (editing) {
-        TextSettingEditor(title, value, type, secret, mono, placeholder, save, onClose = { editing = false; refocus++ })
-    } else {
-        Row(
-            Modifier.fillMaxWidth().defaultMinSize(minHeight = 70.dp).padding(start = 24.dp, end = 14.dp, top = 8.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Text(title, fontSize = 22.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-            val shown = textSettingValue(display(value), secret)
-            Text(
-                shown,
-                fontSize = if (mono && value.isNotBlank() && !secret) 19.sp else 20.sp,
-                fontFamily = if (mono && value.isNotBlank() && !secret) FontFamily.Monospace else null,
-                color = if (value.isBlank()) Color.White.copy(alpha = 0.4f) else Z.textSecondary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 560.dp),
-            )
-            GlassButton("输入", { editing = true }, Modifier.focusRequester(inputButton), glyph = Glyph.Keyboard,
-                height = 52.dp, horizontalPadding = 22.dp, fontSize = 19, label = "$title 输入")
-            if (phone != null) GlassButton("手机输入", { phoneOpen = true }, glyph = Glyph.Phone,
-                height = 52.dp, horizontalPadding = 22.dp, fontSize = 19, label = "$title 手机输入")
-        }
-    }
-    if (phoneOpen && phone != null) {
-        PhoneInputDialog(phone, onDismiss = { phoneOpen = false; refocus++ }, onRemote = { phoneOpen = false; editing = true })
-    }
-}
-
-@Composable
-private fun TextSettingEditor(
-    title: String,
-    value: String,
-    type: KeyboardType,
-    secret: Boolean,
-    mono: Boolean,
-    placeholder: String,
-    save: (String) -> String?,
-    onClose: () -> Unit,
-) {
-    var draft by remember { mutableStateOf(value) }
+    var draft by remember(title) { mutableStateOf(value) }
     var error by remember { mutableStateOf<String?>(null) }
     val field = remember { FocusRequester() }
-    val saveButton = remember { FocusRequester() }
-    LaunchedEffect(Unit) { awaitFrame(); runCatching { field.requestFocus() } }
-    BackHandler(onBack = onClose)
+    fun begin() {
+        draft = value
+        error = null
+        editing = true
+    }
+    fun close() {
+        inputButton.requestFocus()
+        editing = false
+    }
     fun submit() {
         error = save(draft.trim())
-        if (error == null) onClose()
+        if (error == null) close()
     }
-    Column(Modifier.fillMaxWidth().background(Color.White.copy(alpha = 0.10f), RoundedCornerShape(20.dp))) {
+    LaunchedEffect(editing) {
+        if (editing) { awaitFrame(); runCatching { field.requestFocus() } }
+    }
+    BackHandler(enabled = editing, onBack = ::close)
+    Column(Modifier.fillMaxWidth().then(if (editing) Modifier.background(Color.White.copy(alpha = 0.10f), RoundedCornerShape(20.dp)) else Modifier)) {
         Row(
-            Modifier.fillMaxWidth().padding(start = 24.dp, end = 14.dp, top = 12.dp, bottom = 12.dp),
+            Modifier.fillMaxWidth().defaultMinSize(minHeight = 70.dp).padding(start = 24.dp, end = 14.dp, top = if (editing) 12.dp else 8.dp, bottom = if (editing) 12.dp else 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            Text(title, fontSize = 22.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(220.dp))
-            Box(
-                Modifier.weight(1f).height(58.dp).well(Pill, alpha = 0.38f).border(3.dp, Z.focusFill, Pill).padding(horizontal = 24.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                val style = TextStyle(
-                    fontSize = if (mono) 19.sp else 21.sp,
-                    fontFamily = if (mono) FontFamily.Monospace else null,
-                    fontWeight = FontWeight.SemiBold,
-                    color = Z.textPrimary,
-                )
-                if (draft.isEmpty() && placeholder.isNotEmpty()) Text(placeholder, style = style, color = Z.textTertiary, maxLines = 1)
-                BasicTextField(
-                    value = draft,
-                    onValueChange = { draft = it; error = null },
-                    singleLine = true,
-                    textStyle = style,
-                    cursorBrush = SolidColor(Z.focusFill),
-                    keyboardOptions = KeyboardOptions(keyboardType = type, imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { submit() }),
-                    visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .focusRequester(field)
-                        // The field keeps Left and Right for the cursor; Down goes on to 保存.
-                        .onPreviewKeyEvent { e ->
-                            if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                            when (e.key) {
-                                Key.DirectionDown -> { runCatching { saveButton.requestFocus() }; true }
-                                Key.DirectionUp -> true
-                                else -> false
-                            }
-                        },
+            Text(title, fontSize = 22.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = if (editing) Modifier.width(220.dp) else Modifier.weight(1f))
+            if (editing) {
+                Box(
+                    Modifier.weight(1f).height(58.dp).well(Pill, alpha = 0.38f).border(3.dp, Z.focusFill, Pill).padding(horizontal = 24.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    val style = TextStyle(
+                        fontSize = if (mono) 19.sp else 21.sp,
+                        fontFamily = if (mono) FontFamily.Monospace else null,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Z.textPrimary,
+                    )
+                    if (draft.isEmpty() && placeholder.isNotEmpty()) Text(placeholder, style = style, color = Z.textTertiary, maxLines = 1)
+                    BasicTextField(
+                        value = draft,
+                        onValueChange = { draft = it; error = null },
+                        singleLine = true,
+                        textStyle = style,
+                        cursorBrush = SolidColor(Z.focusFill),
+                        keyboardOptions = KeyboardOptions(keyboardType = type, imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { submit() }),
+                        visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(field)
+                            // The field keeps Left and Right for the cursor; Down goes on to 保存.
+                            .onPreviewKeyEvent { e ->
+                                if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                                when (e.key) {
+                                    Key.DirectionDown -> { runCatching { inputButton.requestFocus() }; true }
+                                    Key.DirectionUp -> true
+                                    else -> false
+                                }
+                            },
+                    )
+                }
+            } else {
+                val shown = textSettingValue(display(value), secret)
+                Text(
+                    shown,
+                    fontSize = if (mono && value.isNotBlank() && !secret) 19.sp else 20.sp,
+                    fontFamily = if (mono && value.isNotBlank() && !secret) FontFamily.Monospace else null,
+                    color = if (value.isBlank()) Color.White.copy(alpha = 0.4f) else Z.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 560.dp),
                 )
             }
-            GlassButton("保存", ::submit, Modifier.focusRequester(saveButton), height = 58.dp, horizontalPadding = 22.dp, fontSize = 19, label = "$title 保存")
-            GlassButton("取消", onClose, height = 58.dp, horizontalPadding = 22.dp, fontSize = 19, label = "$title 取消")
+            // Keep the same focus target as the row changes between input and save.
+            val action = if (editing) "保存" else "输入"
+            GlassButton(action, { if (editing) submit() else begin() }, Modifier.focusRequester(inputButton),
+                glyph = if (editing) null else Glyph.Keyboard, height = if (editing) 58.dp else 52.dp,
+                horizontalPadding = 22.dp, fontSize = 19, label = "$title $action")
+            if (editing) {
+                GlassButton("取消", ::close, height = 58.dp, horizontalPadding = 22.dp, fontSize = 19, label = "$title 取消")
+            } else if (phone != null) {
+                GlassButton("手机输入", { phoneOpen = true }, glyph = Glyph.Phone, height = 52.dp,
+                    horizontalPadding = 22.dp, fontSize = 19, label = "$title 手机输入")
+            }
         }
-        error?.let { Text(it, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = Z.warn, modifier = Modifier.padding(start = 260.dp, bottom = 12.dp)) }
+        if (editing && presets.isNotEmpty()) {
+            Row(Modifier.padding(start = 24.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                Text("快速填入", fontSize = 19.sp, color = Z.textSecondary, modifier = Modifier.width(220.dp))
+                presets.forEach { preset ->
+                    GlassButton(preset, { draft = preset; error = null; inputButton.requestFocus() },
+                        height = 48.dp, fontSize = 18, label = "填入 $preset")
+                }
+                GlassButton("清空", { draft = ""; error = null; inputButton.requestFocus() }, height = 48.dp, fontSize = 18)
+            }
+        }
+        if (editing) error?.let { Text(it, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = Z.warn, modifier = Modifier.padding(start = 260.dp, bottom = 12.dp)) }
+    }
+    if (phoneOpen && phone != null) {
+        PhoneInputDialog(phone, onDismiss = { phoneOpen = false; refocus++ }, onRemote = { phoneOpen = false; begin() })
     }
 }

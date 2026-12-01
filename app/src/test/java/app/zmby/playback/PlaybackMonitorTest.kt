@@ -15,6 +15,28 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PlaybackMonitorTest {
+    @Test fun discMenuWaitsForTheFeatureAndIgnoresMenuProgress() = runTest {
+        val disc = app.zmby.emby.MediaSourceInfo("disc", container = "blurayiso")
+        val config = MonitorConfig.forDisc(app.zmby.media.discFormat(disc), bluRayMenu = true)
+        assertEquals(180_000L, config.startupTimeoutMs)
+        assertEquals(30_000L, MonitorConfig.forDisc(null).startupTimeoutMs)
+        val player = FakePlayer().apply { status = playing(900).copy(durationMs = 1_000) }
+        val monitor = PlaybackMonitor(player, Recorder(), 0, null, config = config, now = { testScheduler.currentTime }, reportScope = this)
+        val job = launch { monitor.watch() }
+        advanceTimeBy(181_000)
+        assertFalse(monitor.started)
+        val menuExit = ZidooResult(900, 1_000, "playback_completion")
+        assertEquals(PlaybackOutcome(null, false), monitor.outcome(menuExit))
+        player.status = playing(20_000)
+        advanceTimeBy(1_100)
+        assertTrue(monitor.started)
+        player.status = playing(900).copy(durationMs = 1_000)
+        advanceTimeBy(1_100)
+        assertEquals(PlaybackOutcome(20_000, false), monitor.outcome(menuExit))
+        job.cancel()
+        monitor.finish(menuExit)
+    }
+
     @Test fun remembersSelectionOnlyAfterConfirmedPlaybackAndOnlyOnce() = runTest {
         var remembered = 0
         val player = FakePlayer().apply { status = playing(1_000) }

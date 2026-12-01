@@ -111,8 +111,8 @@ fun SeriesScreen(nav: Nav, server: String, seriesId: String, episodeId: String? 
             finishedSeason = data.getIntExtra(PlaybackActivity.RETURN_SEASON, -1)
         }
     }
-    fun playVersion(v: Version, startMs: Long, versions: VersionsState) =
-        play(context, v.ref, startMs, v.source.id, tracks(v), versions.alternatesTo(v), versions.copies, player::launch)
+    fun playVersion(v: Version, startMs: Long, versions: VersionsState, menu: Boolean = false) =
+        play(context, v.ref, startMs, v.source.id, tracks(v), versions.alternatesTo(v), versions.copies, menu, player::launch)
     val scroll = rememberScrollState()
     val heading = rememberDetailHeading(scroll, gap = 20f)
     val rowState = rememberLazyListState()
@@ -378,7 +378,7 @@ internal class EpisodeSelection {
 private fun SeriesHeaderHost(
     vm: SeriesViewModel, selection: EpisodeSelection, ref: ServerItem, display: DetailDisplay, heading: DetailHeadingState,
     seriesCopies: List<ServerItem>, directoryWork: CatalogWork?,
-    playVersion: (Version, Long, VersionsState) -> Unit, playButton: FocusRequester, initialFocusKey: String?,
+    playVersion: (Version, Long, VersionsState, Boolean) -> Unit, playButton: FocusRequester, initialFocusKey: String?,
     onFocusChanged: (Boolean) -> Unit, onMarks: (ServerItem) -> Unit, danmu: DanmuPanelState?, fullTrailer: FullTrailerState, onQuickSelect: () -> Unit,
     onRetry: (VersionsState, List<String>) -> Unit, onDown: () -> Unit,
 ) {
@@ -399,7 +399,7 @@ private fun SeriesHeaderHost(
     SeriesHeader(ref, display, heading, shown?.item, selected, seriesCopies,
         watchedRef = shown?.canonical?.let { ep -> directoryWork?.let { ServerItem("catalog", it.item(ep).copy(userData = shown.item.userData)) } } ?: selected?.ref,
         episodeCopies = versions.instances + shown?.resources.orEmpty(),
-        onPlay = { _, v, start -> v?.let { playVersion(it, start, versions) } },
+        onPlay = { _, v, start -> v?.let { playVersion(it, start, versions, false) } },
         playButton = playButton,
         initialFocusKey = initialFocusKey, onFocusChanged = onFocusChanged,
         onMarks = { selected?.let { onMarks(it.ref) } },
@@ -411,13 +411,13 @@ private fun SeriesHeaderHost(
     // 「播放正片」 in the full-screen trailer plays what the main button would.
     val mainResume = selected?.item?.let { resumeMsOf(it) } ?: 0L
     androidx.compose.runtime.SideEffect {
-        fullTrailer.playMain = selected?.takeIf { shown?.item != null }?.let { v -> { playVersion(v, mainResume, versions) } }
+        fullTrailer.playMain = selected?.takeIf { shown?.item != null }?.let { v -> { playVersion(v, mainResume, versions, false) } }
     }
 }
 
 @Composable
 private fun SeriesVersionsHost(vm: SeriesViewModel, selection: EpisodeSelection, accordion: Accordion, tracks: (Version) -> TrackChoice,
-    playVersion: (Version, Long, VersionsState) -> Unit) {
+    playVersion: (Version, Long, VersionsState, Boolean) -> Unit) {
     TraceRecomposition("Series.versions")
     val view by vm.episodeView.collectAsStateWithLifecycle()
     val versions = view.versions
@@ -431,7 +431,7 @@ private fun SeriesVersionsHost(vm: SeriesViewModel, selection: EpisodeSelection,
         val key = full.shown?.key
         Box(Modifier.padding(vertical = 20.dp)) {
             VersionSection(full.versions, selection.selected(full), { selection.pick(key, it) }, { selection.preview(key, it) },
-                { card -> val v = full.merged.of(card); playVersion(v, v.item.resumeMs, full.versions) },
+                { card, menu -> val v = full.merged.of(card); playVersion(v, if (menu) 0L else v.item.resumeMs, full.versions, menu) },
                 entry = accordion.entry(SECTION_VERSIONS), hold = holdHint(accordion.order, SECTION_VERSIONS))
         }
     }

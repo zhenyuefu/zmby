@@ -8,10 +8,14 @@ package app.zmby.data
 internal object PhoneInputPage {
     private fun esc(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;")
 
-    fun html(field: InputField): String {
+    fun html(field: InputField, initialMirror: String = ""): String {
+        val mirror = field == InputField.UpdateMirror
+        val presets = if (mirror) app.zmby.update.DownloadMirror.presets.joinToString(" ", prefix = "<div>快速填入 ", postfix = "</div>") {
+            """<button type="button" class="btn" data-domain="${esc(it)}">${esc(it)}</button>"""
+        } else ""
         val link = field.helpUrl?.let { """<a class="btn link" href="${esc(it)}" target="_blank" rel="noopener noreferrer">打开 ${esc(field.source)} 的 API 设置页 ↗</a>""" }.orEmpty()
         val rows = if (field.singleLine) 2 else 5
-        val note = if (field == InputField.UserAgent) "只用于这台电视连接你的服务器" else "${field.label}只保存在电视上"
+        val note = if (mirror) "留空并保存即可使用 GitHub 官方下载" else if (field == InputField.UserAgent) "只用于这台电视连接你的服务器" else "${field.label}只保存在电视上"
         return """
 <!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>zmby 用手机输入</title>
 <style>
@@ -34,15 +38,17 @@ textarea.masked{-webkit-text-security:disc}textarea:focus{outline:2px solid #fff
 <header><span class="brand">zmby</span><span class="tv"><span class="dot" id="dot"></span><span id="tv">正在连接电视…</span></span></header>
 <div><div class="src">${esc(field.source)}</div><h1>${esc(field.title)}</h1></div>
 <section class="card">$link
-<label><span>${esc(field.label)}</span><textarea id="v" class="masked" rows="$rows" spellcheck="false" autocomplete="off" autocapitalize="none" aria-label="${esc(field.label)}"></textarea></label>
-<div class="tools"><button class="btn" id="paste" type="button" hidden>粘贴</button><button class="btn" id="show" type="button" aria-pressed="false">显示</button><button class="btn" id="clear" type="button">清空</button></div>
+<label><span>${esc(field.label)}</span><textarea id="v" class="${if (mirror) "" else "masked"}" rows="$rows" spellcheck="false" autocomplete="off" autocapitalize="none" aria-label="${esc(field.label)}">${if (mirror) esc(initialMirror) else ""}</textarea></label>
+$presets
+<div class="tools"><button class="btn" id="paste" type="button" hidden>粘贴</button><button class="btn" id="show" style="${if (mirror) "display:none" else ""}" type="button" aria-pressed="false">显示</button><button class="btn" id="clear" type="button">清空</button></div>
 <div class="result" id="result" role="status" aria-live="polite"></div></section>
 <button class="primary" id="save" type="button" disabled>保存到电视</button><div class="foot">${esc(note)}</div>
 <script>
 const base=location.pathname.replace(/\/$/,''),v=document.getElementById('v'),save=document.getElementById('save'),result=document.getElementById('result');
 let done=false;
 function say(ok,text){result.className='result '+(ok?'ok':'no');result.textContent=text;}
-function sync(){save.disabled=done||!v.value.trim();}
+function sync(){save.disabled=done||(${!mirror}&&!v.value.trim());}
+document.querySelectorAll('[data-domain]').forEach(b=>b.onclick=()=>{if(done)return;v.value=b.dataset.domain;result.className='result';sync();v.focus();});
 v.addEventListener('input',()=>{result.className='result';sync();});
 document.getElementById('show').onclick=e=>{const on=v.classList.toggle('masked');e.target.textContent=on?'显示':'隐藏';e.target.setAttribute('aria-pressed',String(!on));};
 document.getElementById('clear').onclick=()=>{v.value='';result.className='result';sync();v.focus();};

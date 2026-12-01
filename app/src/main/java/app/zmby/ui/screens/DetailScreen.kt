@@ -165,8 +165,8 @@ fun DetailScreen(nav: Nav, server: String, itemId: String, resourceOnly: Boolean
     // Track picks per version (Emby stream indexes); a version without a pick uses the preferences or the server's defaults.
     var picks by rememberRetained("picks", it.id) { mutableStateOf<Map<String, TrackChoice>>(emptyMap()) }
     fun tracksFor(v: Version?) = v?.let { picks[it.key] } ?: v?.let { app.playbackMemory.tracksFor(it.ref, it.source) } ?: TrackChoice()
-    fun playVersion(v: Version, startMs: Long, versions: VersionsState) =
-        play(context, v.ref, startMs, v.source.id, tracksFor(v), versions.alternatesTo(v), versions.copies)
+    fun playVersion(v: Version, startMs: Long, versions: VersionsState, menu: Boolean = false) =
+        play(context, v.ref, startMs, v.source.id, tracksFor(v), versions.alternatesTo(v), versions.copies, menu)
     val scroll = rememberScrollState()
     val heading = rememberDetailHeading(scroll, gap = 22f)
     val accordion = rememberAccordion(SECTION_VERSIONS, scroll)
@@ -255,7 +255,7 @@ internal fun DetailFullTrailer(vm: DetailViewModel, state: FullTrailerState, tit
 
 @Composable
 private fun DetailHeaderHost(vm: MovieDetailViewModel, selection: EpisodeSelection, ref: ServerItem, display: DetailDisplay, heading: DetailHeadingState,
-    accordion: Accordion, danmu: DanmuPanelState, headerPlay: FocusRequester, fullTrailer: FullTrailerState, playVersion: (Version, Long, VersionsState) -> Unit, onMarks: (ServerItem?) -> Unit) {
+    accordion: Accordion, danmu: DanmuPanelState, headerPlay: FocusRequester, fullTrailer: FullTrailerState, playVersion: (Version, Long, VersionsState, Boolean) -> Unit, onMarks: (ServerItem?) -> Unit) {
     TraceRecomposition("Detail.header")
     val view by vm.view.collectAsStateWithLifecycle()
     val trailerInfo by vm.trailer.collectAsStateWithLifecycle()
@@ -265,7 +265,7 @@ private fun DetailHeaderHost(vm: MovieDetailViewModel, selection: EpisodeSelecti
     // 「播放正片」 in the full-screen trailer plays what the main button would.
     val mainResume = playRef?.item?.let { resumeMsOf(it) } ?: 0L
     androidx.compose.runtime.SideEffect {
-        fullTrailer.playMain = selected?.let { v -> { playVersion(v, mainResume, versions) } }
+        fullTrailer.playMain = selected?.let { v -> { playVersion(v, mainResume, versions, false) } }
     }
     DetailHeader(
         ref,
@@ -274,7 +274,7 @@ private fun DetailHeaderHost(vm: MovieDetailViewModel, selection: EpisodeSelecti
         playItem = playRef?.item,
         watchedRef = if (ref.server == "catalog") ref.copy(item = ref.item.copy(userData = playRef?.item?.userData)) else playRef ?: ref,
         instances = versions.instances,
-        onPlay = { startMs -> selected?.let { playVersion(it, startMs, versions) } },
+        onPlay = { startMs -> selected?.let { playVersion(it, startMs, versions, false) } },
         // Back on the header: scroll all the way up so the title shows again, not just the buttons.
         onFocused = { accordion.showHeader() },
         onMarks = { onMarks(playRef) },
@@ -290,7 +290,7 @@ private fun DetailHeaderHost(vm: MovieDetailViewModel, selection: EpisodeSelecti
 
 @Composable
 private fun DetailVersionsHost(vm: MovieDetailViewModel, selection: EpisodeSelection, accordion: Accordion, tracksFor: (Version?) -> TrackChoice,
-    playVersion: (Version, Long, VersionsState) -> Unit, onPicked: (Version) -> Unit) {
+    playVersion: (Version, Long, VersionsState, Boolean) -> Unit, onPicked: (Version) -> Unit) {
     TraceRecomposition("Detail.versions")
     val view by vm.view.collectAsStateWithLifecycle()
     val versions = view.versions
@@ -304,7 +304,7 @@ private fun DetailVersionsHost(vm: MovieDetailViewModel, selection: EpisodeSelec
         Box(Modifier.padding(vertical = 20.dp)) {
             VersionSection(full.versions, selection.selected(full), onSelect = { v -> selection.pick(null, v); onPicked(v) },
                 onPreview = { v -> selection.preview(null, v) },
-                onPlay = { card -> val v = full.merged.of(card); playVersion(v, v.item.resumeMs, full.versions) },
+                onPlay = { card, menu -> val v = full.merged.of(card); playVersion(v, if (menu) 0L else v.item.resumeMs, full.versions, menu) },
                 entry = accordion.entry(SECTION_VERSIONS), hold = holdHint(accordion.order, SECTION_VERSIONS))
         }
     }

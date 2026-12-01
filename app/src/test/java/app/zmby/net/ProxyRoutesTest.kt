@@ -19,6 +19,19 @@ class ProxyRoutesTest {
         tmdbBase: String = "https://api.tmdb.org/3/", danmuBase: String = "",
     ) = ProxyPlan.build(kind, address, user, password, lines, apis, tmdbBase, danmuBase)
 
+    @Test fun `update checkbox routes official releases and only the selected mirror origin`() {
+        fun updatePlan(apis: Set<ProxyApi>) = ProxyPlan.build(ProxyKind.Http, "proxy.example:7890", "", "",
+            emptyList(), apis, "", "", "https://mirror.example:8443")
+        val enabled = updatePlan(setOf(ProxyApi.GithubUpdate))
+        for (url in listOf("https://api.github.com/repos/zhenyuefu/zmby/releases/latest", "https://github.com/",
+            "https://release-assets.githubusercontent.com/", "https://mirror.example:8443/file")) {
+            assertTrue(enabled.proxies(url))
+            assertFalse(updatePlan(emptySet()).proxies(url))
+        }
+        assertFalse(enabled.proxies("https://mirror.example/file"))
+        assertFalse(enabled.proxies("https://raw.githubusercontent.com/file"))
+    }
+
     @Test fun `addresses accept host and port, bracketed IPv6 and a scheme, nothing else`() {
         assertEquals(ProxyAddress("192.168.1.2", 7890), ProxyAddress.parse(" 192.168.1.2:7890 "))
         assertEquals(ProxyAddress("proxy.example.net", 1080), ProxyAddress.parse("socks5://Proxy.Example.net:1080/"))

@@ -13,6 +13,7 @@ import java.security.SecureRandom
 
 /** A long setting typed on a phone instead of with the remote (ui-spec §2.13 用手机输入). */
 enum class InputField(val source: String, val title: String, val label: String, val helpUrl: String? = null, val singleLine: Boolean = false) {
+    UpdateMirror("GitHub 更新", "加速域名", "HTTPS 域名", singleLine = true),
     TmdbToken("TMDB", "API 读取访问令牌", "令牌", helpUrl = "https://www.themoviedb.org/settings/api"),
     TmdbApiBase("TMDB", "API 地址", "地址", singleLine = true),
     DanmuApiBase("弹幕", "服务器地址", "地址", singleLine = true),
@@ -52,6 +53,7 @@ class InputSession(
     private val clock: () -> Long = System::currentTimeMillis,
     private val guard: ImportGuard = ImportGuard(clock),
     val code: String = (SecureRandom().nextInt(900_000) + 100_000).toString(),
+    private val initialMirror: String = "",
 ) {
     @Volatile private var active = false
     private val _expiresAt = MutableStateFlow(clock() + ImportSession.SESSION_MS)
@@ -107,7 +109,7 @@ class InputSession(
             }
         }
         when (suffix) {
-            "" -> if (ex.request.method == "POST") submit(ex) else ex.sendText(200, PhoneInputPage.html(field), "text/html; charset=utf-8")
+            "" -> if (ex.request.method == "POST") submit(ex) else ex.sendText(200, PhoneInputPage.html(field, initialMirror), "text/html; charset=utf-8")
             "ping" -> ping(ex)
             else -> ex.sendText(404, "not found\n")
         }
@@ -144,7 +146,7 @@ class InputSession(
     private fun submit(ex: HttpExchange) {
         val bytes = ex.readBody(MAX_BYTES) ?: return ex.sendText(413, "内容过长")
         val value = clean(bytes.toString(Charsets.UTF_8), field)
-        if (value.isEmpty()) return ex.sendText(400, reply(false, "内容为空"), "application/json; charset=utf-8")
+        if (value.isEmpty() && field != InputField.UpdateMirror) return ex.sendText(400, reply(false, "内容为空"), "application/json; charset=utf-8")
         if (!busy.compareAndSet(false, true)) return ex.sendText(409, reply(false, "正在验证上一次提交，请稍候"), "application/json; charset=utf-8")
         try {
             touch()
@@ -176,7 +178,7 @@ class InputSession(
         fun clean(raw: String, field: InputField): String = when (field) {
             // A pattern may contain spaces (「Dolby Vision」): only its first line, trimmed.
             InputField.UserAgent, InputField.VersionPattern -> raw.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
-            InputField.TmdbApiBase, InputField.DanmuApiBase -> raw.trim()
+            InputField.TmdbApiBase, InputField.DanmuApiBase, InputField.UpdateMirror -> raw.trim()
             else -> raw.filterNot { it.isWhitespace() }
         }
 
