@@ -3,6 +3,7 @@ package app.zmby.ui.screens
 import app.zmby.aggregate.FailureTracker
 import app.zmby.aggregate.FanOut
 import app.zmby.aggregate.Outcome
+import app.zmby.catalog.CatalogSeasonPage
 import app.zmby.catalog.CatalogEpisode
 import app.zmby.catalog.CatalogSeason
 import app.zmby.catalog.CatalogWork
@@ -56,12 +57,13 @@ internal interface SeriesSource {
     suspend fun serverSeasons(server: String, seriesId: String): List<BaseItemDto>
     suspend fun serverEpisodes(server: String, seriesId: String, season: BaseItemDto): List<BaseItemDto>
     suspend fun nextUp(server: String, seriesId: String): BaseItemDto?
-    suspend fun catalogEpisodes(work: CatalogWork, season: Int): List<CatalogEpisode>
+    suspend fun seasonPage(work: CatalogWork, season: Int): CatalogSeasonPage
     fun resources(targets: List<String>, work: CatalogWork, fallback: ServerItem?): Flow<Outcome<List<ResourceBatch>>>
     suspend fun episodeIdentity(work: CatalogWork, item: BaseItemDto, refresh: Boolean): EpisodeIdentity
     fun mappings(workKey: String): Flow<List<EpisodeMappingRule>>
     fun landscapeImage(ref: ServerItem): String?
     /** 影片信息来源 in order: which source each episode field (name, overview, still) comes from. */
+    val watchOrder: Flow<Map<String, Int>>
     val metadataOrder: Flow<List<SourceRules.MetaSource>>
     /** When [server]'s cool-down ends, if it is cooling. */
     fun coolingUntil(server: String): Long?
@@ -98,9 +100,20 @@ internal data class SeriesShape(
     val seasons: List<CatalogSeason> = emptyList(),
     val season: Int = -1,
     val episodeCount: Int = 0,
+    val selectedSeason: CatalogSeason? = null,
+    val serverSeason: BaseItemDto? = null,
+    val firstEpisodeYear: Int? = null,
 ) {
     companion object {
-        fun of(d: SeriesData) = SeriesShape(d.directoryWork, d.seasons, d.season, d.episodes.size)
+        fun of(d: SeriesData): SeriesShape {
+            val page = d.directoryWork?.let { d.directory.pages[d.season] }
+            val serverSeason = if (d.directoryWork == null) d.serverSeasons.firstOrNull { it.indexNumber == d.season } else null
+            val rows = d.episodes.takeIf { it.firstOrNull()?.item?.parentIndexNumber == d.season }.orEmpty()
+            val first = rows.firstOrNull { it.item.indexNumber == 1 }
+            val year = (first?.canonical?.date ?: first?.item?.premiereDate)?.take(4)?.toIntOrNull() ?: first?.item?.productionYear
+            return SeriesShape(d.directoryWork, d.seasons, d.season, page?.episodes?.size ?: rows.size,
+                page?.season ?: d.seasons.firstOrNull { it.number == d.season }, serverSeason, year)
+        }
     }
 }
 
@@ -177,7 +190,7 @@ internal class SeriesPipeline(
     private val identities = MutableStateFlow<Map<String, EpisodeIdentity>>(emptyMap())
 
     private val seasons: StateFlow<List<CatalogSeason>> = combine(canonical, serverSeasons) { c, ss ->
-        c?.seasons ?: ss.map { CatalogSeason(it.indexNumber ?: 0, it.name.orEmpty(), it.childCount ?: 0) }
+        c?.seasons ?: ss.map { CatalogSeason(it.indexNumber ?: 0, it.name.orEmpty(), it.childCount ?: 0, it.premiereDate ?: it.productionYear?.toString(), it.overview, it.communityRating) }
     }.distinctUntilChanged().stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     private val mappings: StateFlow<List<EpisodeMappingRule>> = canonical.map { it?.ref?.key.orEmpty() }.distinctUntilChanged()
@@ -186,7 +199,7 @@ internal class SeriesPipeline(
 
     private val allResources: StateFlow<List<ServerItem>> = batches.map { b -> b.flatMap { it.episodes }.distinctBy { it.key } }
         .flowOn(compute).stateIn(scope, SharingStarted.Eagerly, emptyList())
-    private val allCatalog: StateFlow<List<CatalogEpisode>> = directory.map { d -> d.pages.values.flatten() }
+    private val allCatalog: StateFlow<List<CatalogEpisode>> = directory.map { d -> d.pages.values.flatMap { it.episodes } }
         .flowOn(compute).stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     private val mapped: StateFlow<EpisodeResources> = combine(canonical, directory, batches, progress, identities, mappings) { args ->
@@ -197,22 +210,22 @@ internal class SeriesPipeline(
         @Suppress("UNCHECKED_CAST") val p = args[3] as Map<String, UserItemData>
         @Suppress("UNCHECKED_CAST") val ids = args[4] as Map<String, EpisodeIdentity>
         @Suppress("UNCHECKED_CAST") val rules = args[5] as List<EpisodeMappingRule>
-        ResourceMapping.episodes(work, dir.pages.values.flatten(),
+        ResourceMapping.episodes(work, dir.pages.values.flatMap { it.episodes },
             b.map { batch -> batch.copy(episodes = batch.episodes.map { it.withPlaybackProgress(p) }) },
             (work.seasons.map { it.number }.toSet() + dir.seasons) - dir.pages.keys, ids, rules)
     }.flowOn(compute).stateIn(scope, SharingStarted.Eagerly, EpisodeResources(emptyMap(), emptyList()))
 
     private val metadataOrder = source.metadataOrder.distinctUntilChanged().stateIn(scope, SharingStarted.Eagerly, emptyList())
 
-    private val episodes: StateFlow<List<EpisodeRow>> = combine(canonical, directory, serverEpisodes, season, mapped, progress, metadataOrder) { args ->
+    private val episodes: StateFlow<List<EpisodeRow>> = combine(canonical, directory, serverEpisodes, season, mapped, progress, metadataOrder, source.watchOrder) { args ->
         @Suppress("UNCHECKED_CAST")
         rows(args[0] as CatalogWork?, args[1] as SeriesDirectory, args[2] as List<BaseItemDto>, args[3] as Int, args[4] as EpisodeResources, args[5] as Map<String, UserItemData>,
-            args[6] as List<SourceRules.MetaSource>)
+            args[6] as List<SourceRules.MetaSource>, args[7] as Map<String, Int>)
     }.flowOn(compute).stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     private fun rows(work: CatalogWork?, dir: SeriesDirectory, serverEps: List<BaseItemDto>, seasonNumber: Int, mapped: EpisodeResources, progress: Map<String, UserItemData>,
-        order: List<SourceRules.MetaSource>): List<EpisodeRow> {
-        val catalogEpisodes = dir.pages[seasonNumber]
+        order: List<SourceRules.MetaSource>, watchOrder: Map<String, Int>): List<EpisodeRow> {
+        val catalogEpisodes = dir.pages[seasonNumber]?.episodes
         return if (work != null && catalogEpisodes != null) catalogEpisodes.map { ep ->
             val key = episodeSlot(ep.season, ep.number, ep.id)
             val resources = mapped.matched[ep.id].orEmpty()
@@ -221,7 +234,7 @@ internal class SeriesPipeline(
             val fields = EpisodeFields.pick(order, work.ref.source, EpisodeFields.Fields(ep.title, ep.overview, ep.image)) { s ->
                 byServer[s]?.first()?.let { r -> EpisodeFields.Fields(episodeName(r.item), r.item.overview, source.landscapeImage(r)) }
             }
-            val item = work.item(ep).copy(name = fields.name ?: ep.title, overview = fields.overview ?: ep.overview, userData = resources.firstOrNull()?.item?.userData)
+            val item = work.item(ep).copy(name = fields.name ?: ep.title, overview = fields.overview ?: ep.overview, userData = app.zmby.aggregate.WatchingMerge.latestPlayback(resources, watchOrder) ?: resources.firstOrNull()?.item?.userData)
             EpisodeRow(key, ServerItem("catalog", item).withPlaybackProgress(progress).item.copy(id = key), fields.image ?: ep.image, ep, resources)
         } else {
             val counts = serverEps.groupingBy { it.parentIndexNumber to it.indexNumber }.eachCount()
@@ -258,7 +271,7 @@ internal class SeriesPipeline(
      * change as each server's resources arrive (they change [state]), so the root, header and backdrop
      * do not recompose then; the episode block and the header's availability line read their own parts.
      */
-    val shape: StateFlow<SeriesShape> = state.map(SeriesShape::of).distinctUntilChanged()
+    val shape: StateFlow<SeriesShape> = state.map(SeriesShape::of).distinctUntilChanged().flowOn(compute)
         .stateIn(scope, SharingStarted.Eagerly, SeriesShape.of(state.value))
 
     /** Servers still looking for the work's resources, and those that failed (the header's line under the title). */
@@ -343,7 +356,7 @@ internal class SeriesPipeline(
                 }
                 coroutineScope {
                     val waiting = launch { delay(DIRECTORY_WAIT_MS); giveUp("too slow") }
-                    seriesDirectory(work.seasons.map { it.number }, number, previous) { source.catalogEpisodes(work, it) }.collect { d ->
+                    seriesDirectory(work.seasons.map { it.number }, number, previous) { source.seasonPage(work, it) }.collect { d ->
                         directory.value = d
                         episodeError.value = if (d.failed.isEmpty()) null else "${d.failed.size} 季目录暂时无法加载"
                         val listed = if (judged != null) judged in d.pages else d.pages.isNotEmpty()

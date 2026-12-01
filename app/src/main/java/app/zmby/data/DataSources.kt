@@ -1,5 +1,7 @@
 package app.zmby.data
 
+import kotlinx.coroutines.flow.distinctUntilChanged
+
 import app.zmby.log.ZLog
 import app.zmby.store.DataSourceRow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -189,6 +191,11 @@ class DataSources(
 
     /** Position by server id in [feature]'s order (every server, also those not in its source). */
     fun order(feature: SourceFeature): Map<String, Int> = SourceRules.order(_rows.value, feature, registry.all)
+
+    val watchOrder: kotlinx.coroutines.flow.Flow<Map<String, Int>> = kotlinx.coroutines.flow.combine(rows, registry.lineup) { rows, servers ->
+        val enabled = SourceRules.scope(rows, SourceFeature.WatchHistory, servers).toSet()
+        SourceRules.order(rows, SourceFeature.WatchHistory, servers).filterKeys { it in enabled }
+    }.distinctUntilChanged()
 
     fun custom(feature: SourceFeature): Boolean = SourceRules.custom(_rows.value, feature)
 

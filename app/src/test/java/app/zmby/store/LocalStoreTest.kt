@@ -40,6 +40,20 @@ class LocalStoreTest {
 
     @After fun close() = db.close()
 
+    @Test fun movieFindsOfflineCopyAndRejectsConflictingIds() = runBlocking {
+        val open = app.zmby.data.ServerItem("a", movie("1", "film").copy(providerIds = mapOf("Tmdb" to "10", "Imdb" to "tt123")))
+        val offline = open.copy(server = "b", item = open.item.copy(id = "2"))
+        val other = open.copy(server = "c", item = open.item.copy(id = "3", providerIds = mapOf("Tmdb" to "10", "Imdb" to "tt456")))
+        val data = UserItemData(playbackPositionTicks = 123, lastPlayedDate = java.time.Instant.ofEpochMilli(now).toString())
+        store.recordStop(offline, data, now)
+        store.recordStop(other, data.copy(playbackPositionTicks = 999), now)
+        val restarted = LocalStore(db, json)
+        val copies = restarted.playbackCopies(listOf(open), listOf(open)).first()
+        assertEquals(listOf(offline.key), copies.map { it.key })
+        assertEquals(123L, copies.single().item.userData?.playbackPositionTicks)
+        assertEquals(emptyList<app.zmby.data.ServerItem>(), restarted.playbackCopies(listOf(open), emptyList()).first())
+    }
+
     private fun movie(id: String, name: String, tmdb: String? = "27205", overview: String? = null) = BaseItemDto(
         id = id, name = name, type = "Movie", overview = overview, productionYear = 2010,
         providerIds = tmdb?.let { mapOf("Tmdb" to it) }.orEmpty(), imageTags = mapOf("Primary" to "p$id"),

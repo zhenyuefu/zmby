@@ -21,6 +21,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
 import androidx.tv.material3.Text
+import app.zmby.aggregate.WatchingMerge
+import app.zmby.data.withSharedPlayback
+import kotlinx.coroutines.flow.first
 import app.zmby.data.ServerItem
 import app.zmby.emby.BaseItemDto
 import app.zmby.log.ZLog
@@ -74,7 +77,6 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import app.zmby.emby.MediaSourceInfo
-import app.zmby.emby.msToTicks
 import app.zmby.emby.ticksToMs
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
@@ -252,7 +254,16 @@ class PlaybackActivity : ComponentActivity() {
             val full = try { zmby.library.item(server, ep.id) }
             catch (e: kotlinx.coroutines.CancellationException) { throw e }
             catch (_: Exception) { ep }
-            start(full, full.resumeMs, null, TrackChoice(), carried)
+            val ref = ServerItem(server, full)
+            val local = withContext(Dispatchers.Default) {
+                val refs = listOf(ref)
+                val fromWatching = WatchingMerge.resumeFor(zmby.homeLocalRows.rows.value.watching, refs)
+                val candidates = zmby.store.playbackCopies(refs, refs).first() + refs + listOfNotNull(fromWatching)
+                WatchingMerge.latestPlayback(candidates, zmby.sources.watchOrder.first())
+            }
+            val nextItem = full.withSharedPlayback(local)
+            requestedStartMs = nextItem.resumeMs
+            start(nextItem, requestedStartMs, null, TrackChoice(), carried)
         }
     }
 
@@ -540,6 +551,7 @@ class PlaybackActivity : ComponentActivity() {
             return
         }
         // Reporting runs in the app scope so it completes even if this screen goes away.
+        val completed = active.monitor.outcome(result)
         val outcome = app.appScope.async { active.monitor.finish(result) }
         val item = current
         val playedServer = server
@@ -547,27 +559,27 @@ class PlaybackActivity : ComponentActivity() {
         val matched = copies
         val startedAt = System.currentTimeMillis() - elapsed
         // The local rows change at once (local-data spec: 从播放器回来时先用本地上报结果更新).
-        if (item != null) app.appScope.launch(Dispatchers.IO) {
+        val saved = app.appScope.launch(Dispatchers.IO) {
+            if (item == null || completed.positionMs == null && !completed.watched) return@launch
+            runCatching { app.onPlayed(ServerItem(playedServer, item), completed) }
+                .onFailure { ZLog.w(TAG, "local progress not recorded", it) }
+            completed.positionMs?.let { pos -> runCatching { app.segments.recordStop(app.workKeyOf(playedServer, item), pos) } }
+        }
+        if (item != null && matched.isNotEmpty()) app.appScope.launch(Dispatchers.IO) {
             val done = outcome.await() ?: return@launch
             if (done.positionMs == null && !done.watched) return@launch
-            runCatching { app.store.recordProgress(playedServer, item.id, msToTicks(done.positionMs ?: 0), done.watched) }
-                .onFailure { ZLog.w(TAG, "local progress not recorded", it) }
-            // 本地手动标记 › 取上次停止位置.
-            done.positionMs?.let { pos -> runCatching { app.segments.recordStop(app.workKeyOf(playedServer, item), pos) } }
-            app.onPlayed(ServerItem(playedServer, item), done)
-            if (matched.isNotEmpty()) runCatching {
+            runCatching {
                 app.watchSync.afterPlayback(ServerItem(playedServer, item), playedVersion?.runTimeTicks?.let(::ticksToMs) ?: item.runtimeMs, done, matched, startedAt)
             }.onFailure { ZLog.w(TAG, "观看进度回写 failed", it) }
         }
-        val completed = active.monitor.outcome(result)
         if (callingActivity != null && item?.type == "Episode" && completed.watched) {
             setResult(RESULT_OK, Intent().putExtra(EXTRA_SERVER, playedServer).putExtra(RETURN_ITEM, item.id)
                 .putExtra(RETURN_SEASON, item.parentIndexNumber ?: -1))
         }
         lifecycleScope.launch {
-            // Give the stop report a moment so the screen underneath reloads the new resume point.
-            withTimeoutOrNull(REPORT_WAIT_MS) { outcome.await() }
+            saved.join()
             if (item?.type != "Episode" || !completed.watched || !app.settings.offerNextEpisode.value) return@launch finish()
+            if (overlayNext == null) withTimeoutOrNull(3_000L) { outcome.await() }
             val upNext = overlayNext ?: runCatching { app.library.nextEpisode(ServerItem(server, item), carriedVersion) }
                 .onFailure { ZLog.w(TAG, "next episode lookup failed", it) }
                 .getOrNull()
@@ -687,7 +699,6 @@ class PlaybackActivity : ComponentActivity() {
         private const val EXTRA_SUBTITLE = "subtitle_index"
         private const val NO_TRACK = Int.MIN_VALUE
         private const val EXTRA_ALTERNATES = "alternates"
-        private const val REPORT_WAIT_MS = 3_000L
         private const val UP_NEXT_SECONDS = 10
         /** The player's own menu path (danmu2ass research §2). */
         val DANMU_DUAL_STEPS = listOf(

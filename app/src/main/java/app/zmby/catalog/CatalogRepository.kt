@@ -205,15 +205,22 @@ class CatalogRepository(private val api: CatalogHttp, private val cache: Catalog
             art(ArtworkLanguage.choose(images.rows("posters"), posterLanguage(), original)),
             art(ArtworkLanguage.choose(images.rows("backdrops"), posterLanguage(), original, neutral = true), "w1280"),
             art(ArtworkLanguage.choose(images.rows("logos"), logoLanguage(), original), "w500"),
-            body.rows("seasons").mapNotNull { s -> s.num("season_number")?.let { CatalogSeason(it, s.str("name") ?: "第 $it 季", s.num("episode_count") ?: 0, s.str("air_date")) } },
+            body.rows("seasons").mapNotNull { s -> s.num("season_number")?.let { CatalogSeason(it, s.str("name") ?: "第 $it 季", s.num("episode_count") ?: 0, s.str("air_date"), s.str("overview"), s.dec("vote_average")) } },
             cast.groupBy { it.key }.values.map { people -> people.first().copy(role = people.map { it.role }.filter { it.isNotBlank() }.distinct().joinToString(" · ")) }, ids,
             aliases = names(body, titleField), originalLanguage = body.str("original_language"),
             collectionId = body.child("belongs_to_collection").str("id")?.takeIf { ref.kind == "movie" && it.toLongOrNull()?.let { n -> n > 0 } == true })
     }
-    suspend fun episodes(work: CatalogWork, season: Int): List<CatalogEpisode> = withContext(Dispatchers.IO) {
+    suspend fun episodes(work: CatalogWork, season: Int): List<CatalogEpisode> = seasonPage(work, season).episodes
+
+    suspend fun seasonPage(work: CatalogWork, season: Int): CatalogSeasonPage = withContext(Dispatchers.IO) {
         if (work.ref.source == "tmdb") {
             val body = api.tmdb("tv/${work.ref.id}/season/$season", mapOf("language" to textLanguage()))
-            body.rows("episodes").mapNotNull { ep -> ep.str("id")?.let { CatalogEpisode(it, season, ep.num("episode_number"), ep.str("name") ?: "第 ${ep.num("episode_number")} 集", ep.str("overview").orEmpty(), art(ep.str("still_path")), ep.str("air_date")) } }
+            val episodes = body.rows("episodes").mapNotNull { ep -> ep.str("id")?.let { CatalogEpisode(it, season, ep.num("episode_number"), ep.str("name") ?: "第 ${ep.num("episode_number")} 集", ep.str("overview").orEmpty(), art(ep.str("still_path")), ep.str("air_date")) } }
+            val summary = work.seasons.firstOrNull { it.number == season }
+            val metadata = CatalogSeason(season, body.str("name") ?: summary?.title.orEmpty(),
+                summary?.episodes?.takeIf { it > 0 } ?: episodes.size, body.str("air_date") ?: summary?.date,
+                body.str("overview") ?: summary?.overview, body.dec("vote_average")?.takeIf { it > 0 } ?: summary?.rating)
+            CatalogSeasonPage(episodes, metadata)
         } else {
             val all = mutableListOf<CatalogEpisode>()
             var offset = 0
@@ -234,7 +241,7 @@ class CatalogRepository(private val api: CatalogHttp, private val cache: Catalog
                 if (rows.isEmpty() || offset >= (body.num("total") ?: offset)) break
                 if (offset > 20_000) throw CatalogException("Bangumi 分页结果异常")
             }
-            all
+            CatalogSeasonPage(all)
         }
     }
 
@@ -260,7 +267,7 @@ class CatalogRepository(private val api: CatalogHttp, private val cache: Catalog
         return CatalogWork(ref, bgmName(body), body.str("name").orEmpty(), body.str("summary").orEmpty(), body.str("date")?.take(4)?.toIntOrNull(),
             body.child("rating").dec("score"), body.rows("tags").mapNotNull { it.str("name") }.take(5),
             // Bangumi artwork has no script tags, so do not substitute it for a strict poster preference.
-            seasons = if (ref.kind == "tv") listOf(CatalogSeason(1, "本篇 · Bangumi 条目", body.num("eps") ?: body.num("total_episodes") ?: 0), CatalogSeason(0, "SP · 特别篇", 0)) else emptyList(),
+            seasons = if (ref.kind == "tv") listOf(CatalogSeason(1, "本篇 · Bangumi 条目", body.num("eps") ?: body.num("total_episodes") ?: 0, body.str("date"), body.str("summary")), CatalogSeason(0, "SP · 特别篇", 0)) else emptyList(),
             cast = cast.groupBy { it.key }.values.map { it.first().copy(role = it.map { p -> p.role }.distinct().joinToString(" · ")) }, ids = mapOf("Bangumi" to ref.id))
     }
     private fun personKey(source: String, id: String) = "person-view:$source:$id:${textLanguage()}"

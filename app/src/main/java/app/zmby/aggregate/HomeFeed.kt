@@ -70,6 +70,16 @@ data class HomeServers(val watch: List<String>, val latest: List<String>, val or
 class HomeFeed(private val library: Library, private val fanOut: FanOut, private val store: LocalStore) {
     val watching = WatchingFeed(library, fanOut, store)
 
+    private val retryAfter = ConcurrentHashMap<String, Long>()
+
+    private suspend fun due(keys: List<String>, force: Boolean, now: Long): Set<String> {
+        if (force) return keys.toSet()
+        val dates = store.fetchedAt(keys)
+        return keys.filterTo(mutableSetOf()) { key ->
+            (retryAfter[key] ?: 0L) <= now && Freshness.due(Freshness.Kind.Latest, dates[key], now)
+        }
+    }
+
     fun rows(servers: HomeServers): Flow<HomeRows> {
         val keys = servers.latest.map(::latestKey)
         val latest = store.listsFlow(keys).map { lists ->
@@ -77,12 +87,12 @@ class HomeFeed(private val library: Library, private val fanOut: FanOut, private
             HomeMerge.latest(hits) to lists.values.any { it.fetchedAt > 0 }
         }
         val watchKeys = servers.watch.map(WatchingFeed::resumeKey)
-        return kotlinx.coroutines.flow.combine(latest, watching.cards(servers.watch, servers.watchOrder), store.listsFlow(watchKeys)) { (l, loaded), cards, watchLists ->
+        return kotlinx.coroutines.flow.combine(latest, watching.cards(servers.watch, servers.watchOrder), store.db.lists().listsFlow(watchKeys).map { rows -> rows.any { it.fetchedAt > 0 } }.distinctUntilChanged()) { (l, loaded), cards, watchLoaded ->
             HomeRows(
                 watching = cards,
                 latest = l.first,
                 latestCopies = l.second,
-                loaded = loaded || watchLists.values.any { it.fetchedAt > 0 },
+                loaded = loaded || watchLoaded,
             )
         }.flowOn(Dispatchers.Default)
     }
@@ -92,13 +102,14 @@ class HomeFeed(private val library: Library, private val fanOut: FanOut, private
      * the player), 最新添加 only when older than ten minutes unless [force]. Returns each server's
      * fresh 最新添加 (for its pinyin probe).
      */
-    suspend fun refresh(servers: HomeServers, force: Boolean = false, now: Long = System.currentTimeMillis(), watchingForce: Boolean = force): Map<String, List<BaseItemDto>> = coroutineScope {
-        val latestDue = servers.latest.filter { force || Freshness.due(Freshness.Kind.Latest, store.list(latestKey(it))?.fetchedAt, now) }
+    suspend fun refresh(servers: HomeServers, force: Boolean = false, now: Long = System.currentTimeMillis(), watchingForce: Boolean = force): Map<String, List<BaseItemDto>> = kotlinx.coroutines.withContext(Dispatchers.Default) {
+        val keys = due(servers.latest.map(::latestKey), force, now)
+        val latestDue = servers.latest.filter { latestKey(it) in keys }
         val fresh = ConcurrentHashMap<String, List<BaseItemDto>>()
         launch { watching.refresh(servers.watch, watchingForce, now) }
         latestDue.forEach { server ->
             launch {
-                refreshLatest(server, latestKey(server)) { library.latest(server) }?.let { fresh[server] = it }
+                refreshLatest(server, latestKey(server), now) { library.latest(server) }?.let { fresh[server] = it }
             }
         }
         fresh
@@ -120,7 +131,8 @@ class HomeFeed(private val library: Library, private val fanOut: FanOut, private
      * list, so the hero quietly falls back to the latest additions. Read-only requests.
      */
     suspend fun refreshHero(servers: List<String>, force: Boolean = false, now: Long = System.currentTimeMillis()) {
-        val due = servers.filter { force || Freshness.due(Freshness.Kind.Latest, store.list(suggestionsKey(it))?.fetchedAt, now) }
+        val keys = due(servers.map(::suggestionsKey), force, now)
+        val due = servers.filter { suggestionsKey(it) in keys }
         if (due.isEmpty()) return
         suspend fun <T> quietly(what: String, server: String, call: suspend () -> List<T>): List<T> = try {
             call()
@@ -159,17 +171,18 @@ class HomeFeed(private val library: Library, private val fanOut: FanOut, private
             }.flowOn(Dispatchers.Default)
 
     /** One server's home: the newest of each library (one Latest request per library), when older than ten minutes. */
-    suspend fun refreshServer(server: String, force: Boolean = false, now: Long = System.currentTimeMillis()) = coroutineScope {
+    suspend fun refreshServer(server: String, force: Boolean = false, now: Long = System.currentTimeMillis()) = kotlinx.coroutines.withContext(Dispatchers.Default) {
         val libs = try { library.libraries(server, force).filter { it.onHome } } catch (e: CancellationException) { throw e } catch (e: Exception) {
-            ZLog.w(TAG, "libraries of ${library.status(server)?.name}: ${e.message}"); return@coroutineScope
+            ZLog.w(TAG, "libraries of ${library.status(server)?.name}: ${e.message}"); return@withContext
         }
-        val due = libs.filter { force || Freshness.due(Freshness.Kind.Latest, store.list(latestKey(server, it.id))?.fetchedAt, now) }
+        val keys = due(libs.map { latestKey(server, it.id) }, force, now)
+        val due = libs.filter { latestKey(server, it.id) in keys }
         val slots = kotlinx.coroutines.sync.Semaphore(2)
         due.map { lib ->
             launch {
                 slots.acquire()
                 try {
-                    refreshLatest(server, latestKey(server, lib.id)) { library.latestIn(lib) }
+                    refreshLatest(server, latestKey(server, lib.id), now) { library.latestIn(lib) }
                 } finally {
                     slots.release()
                 }
@@ -177,10 +190,14 @@ class HomeFeed(private val library: Library, private val fanOut: FanOut, private
         }
     }
 
-    private suspend fun refreshLatest(server: String, key: String, load: suspend () -> List<ServerItem>): List<BaseItemDto>? {
+    private suspend fun refreshLatest(server: String, key: String, now: Long, load: suspend () -> List<ServerItem>): List<BaseItemDto>? {
         return when (val result = fanOut.homeSection(server) { load() }) {
-            is Outcome.Ok -> result.value.map { it.item }.also { store.putList(key, server, it) }
+            is Outcome.Ok -> result.value.map { it.item }.also {
+                store.putList(key, server, it)
+                retryAfter.remove(key)
+            }
             is Outcome.Failed -> {
+                retryAfter[key] = now + 60_000L
                 ZLog.w(TAG, "latest of ${library.status(server)?.name}: ${result.error.message}")
                 null
             }

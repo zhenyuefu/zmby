@@ -41,7 +41,18 @@ interface ProgressReportDao {
     @Query("SELECT * FROM progress_report ORDER BY played_at DESC LIMIT :limit")
     fun observeRecent(limit: Int): kotlinx.coroutines.flow.Flow<List<ProgressReportRow>>
 
+    @Query("""SELECT w.*, p.position_ticks AS reportTicks, p.played AS reportPlayed, p.played_at AS reportAt
+              FROM progress_report p JOIN work_instance w ON w.server_id = p.server_id AND w.item_id = p.item_id
+              WHERE p.server_id IN (:servers) ORDER BY p.played_at DESC LIMIT :limit""")
+    fun watching(servers: List<String>, limit: Int): kotlinx.coroutines.flow.Flow<List<ReportedItem>>
+
     /** Keeps the newest [keep] reports; older ones are long since in the servers' own lists. */
     @Query("DELETE FROM progress_report WHERE played_at < (SELECT MIN(played_at) FROM (SELECT played_at FROM progress_report ORDER BY played_at DESC LIMIT :keep))")
     suspend fun prune(keep: Int)
 }
+
+
+data class ReportedItem(
+    @androidx.room.Embedded val instance: WorkInstance,
+    val reportTicks: Long?, val reportPlayed: Boolean?, val reportAt: Long?,
+)

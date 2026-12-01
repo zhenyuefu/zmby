@@ -1,6 +1,7 @@
 package app.zmby.ui.screens
 
 import app.zmby.ZmbyApp
+import app.zmby.aggregate.WatchingMerge
 import app.zmby.aggregate.Verdict
 import app.zmby.aggregate.Confidence
 import app.zmby.aggregate.FailureTracker
@@ -36,8 +37,6 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
-import app.zmby.data.newestProgress
-import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flatMapLatest
@@ -427,18 +426,19 @@ internal class VersionPresenter(
         }
     }.flowOn(Dispatchers.Default)
 
-    /** Each copy's progress from the store, kept while the copies change (no resume point drops for a moment). */
-    private val storedProgress = versions.map { (_, v) -> v.ordered.map { it.ref }.distinctBy { it.key } }
-        .distinctUntilChanged { a, b -> a.map { it.key } == b.map { it.key } }
-        .flatMapLatest { copies -> if (copies.isEmpty()) flowOf(emptyMap()) else app.store.progressFlow(copies) }
-
-    val view: StateFlow<EpisodeView> = combine(versions, storedProgress.onStart { emit(emptyMap()) }, app.recentProgress, app.settings.watchedPercent, combine(tick, seriesMemory) { _, saved -> saved }) { (row, v), stored, local, percent, prior ->
-        val records = newestProgress(stored, local)
-        val ordered = v.ordered.map { it.copy(item = it.ref.withPlaybackProgress(records).item) }
-        val refs = ordered.map { it.ref }.distinctBy { it.key }
-        val memory = app.playbackMemory.latest(refs)
-        val edition = app.playbackMemory.latestSeries(refs) ?: prior
-        EpisodeView(row, v, VersionProgress(ordered, playbackDefault(ordered, memory, percent, edition)))
+    val view: StateFlow<EpisodeView> = versions.flatMapLatest { (row, versions) ->
+        val refs = versions.ordered.map { it.ref }.distinctBy { it.key }
+        val confirmed = (versions.copies + row?.resources.orEmpty()).distinctBy { it.key }
+        val watching = app.homeLocalRows.rows.map { WatchingMerge.resumeFor(it.watching, confirmed) }.distinctUntilChanged()
+        val cached = combine(app.store.playbackCopies((refs + confirmed).distinctBy { it.key }, confirmed), watching) { stored, resume ->
+            stored + listOfNotNull(resume)
+        }
+        combine(cached, app.recentProgress, app.sources.watchOrder,
+            app.settings.watchedPercent, combine(tick, seriesMemory) { _, prior -> prior }) { stored, local, order, percent, prior ->
+            val memory = app.playbackMemory.latest(refs)
+            val edition = app.playbackMemory.latestSeries(refs) ?: prior
+            EpisodeView(row, versions, sharedVersionProgress(versions, stored + row?.resources.orEmpty(), local, order, memory, percent, edition))
+        }
     }.flowOn(Dispatchers.Default).stateIn(scope, SharingStarted.Eagerly, EpisodeView(null, VersionsState(emptyList(), 0, null), VersionProgress(emptyList(), null)))
 
     /** Whether there is a version to play: the one thing about versions a page layout needs. */

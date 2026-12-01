@@ -507,8 +507,12 @@ private fun HomeHeroItem(nav: Nav, vm: HomeViewModel, carousel: HeroCarousel, ha
                     val watching by vm.watching.collectAsStateWithLifecycle()
                     val enabled = health.filter { it.enabled }
                     val allOff = enabled.isNotEmpty() && enabled.all { it.health == Health.Off }
-                    val nothing = watching.isEmpty() && rows.latest.isEmpty()
-                    if (nothing && (allOff || rows.loaded)) {
+                    val layout by vm.layout.collectAsStateWithLifecycle()
+                    val nothing = watching.isEmpty() && rows.latest.isEmpty() && !layout.watchlist
+                    val cacheReady by app.homeLocalRows.cacheReady.collectAsStateWithLifecycle()
+                    if (!cacheReady) {
+                        Text("正在读取本地片库…", fontSize = 23.sp, color = Z.textSecondary)
+                    } else if (nothing && (allOff || rows.loaded)) {
                         HomeEmpty(
                             if (allOff) "暂时连不上任何服务器" else "这些服务器上还没有可显示的内容",
                             if (allOff) "检查网络或服务器状态后重试。打开过的影片和收藏在本地仍可浏览。" else "可以在服务器页打开媒体库的首页开关，或换一个首页来源。",

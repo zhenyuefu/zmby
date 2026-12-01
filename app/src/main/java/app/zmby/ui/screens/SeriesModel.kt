@@ -6,7 +6,7 @@ import app.zmby.ZmbyApp
 import app.zmby.aggregate.FanOut
 import app.zmby.aggregate.Outcome
 import app.zmby.aggregate.VersionFinder
-import app.zmby.catalog.CatalogEpisode
+import app.zmby.catalog.CatalogSeasonPage
 import app.zmby.catalog.CatalogId
 import app.zmby.catalog.CatalogResources
 import app.zmby.catalog.CatalogWork
@@ -84,11 +84,12 @@ private class AppSeriesSource(private val app: ZmbyApp, private val resources: C
             directoryEpisodes(app, server, seriesId, season.id).map { it.copy(parentIndexNumber = it.parentIndexNumber ?: season.indexNumber, seriesId = it.seriesId ?: seriesId) }
         }
     override suspend fun nextUp(server: String, seriesId: String) = app.library.nextUp(server, seriesId)
-    override suspend fun catalogEpisodes(work: CatalogWork, season: Int): List<CatalogEpisode> = app.catalog.episodes(work, season)
+    override suspend fun seasonPage(work: CatalogWork, season: Int): CatalogSeasonPage = app.catalog.seasonPage(work, season)
     override fun resources(targets: List<String>, work: CatalogWork, fallback: ServerItem?): Flow<Outcome<List<ResourceBatch>>> = resources.series(targets, work, fallback)
     override suspend fun episodeIdentity(work: CatalogWork, item: BaseItemDto, refresh: Boolean): EpisodeIdentity = app.catalog.episodeIdentity(work, item, refresh = refresh)
     override fun mappings(workKey: String): Flow<List<EpisodeMappingRule>> = app.store.episodeMappings.observe(workKey)
     override fun landscapeImage(ref: ServerItem) = app.library.landscapeImage(ref)
+    override val watchOrder = app.sources.watchOrder
     override val metadataOrder: Flow<List<app.zmby.data.SourceRules.MetaSource>> =
         combine(app.sources.rows, app.registry.lineup) { _, _ -> app.sources.metadata() }
     override fun coolingUntil(server: String) = app.registry.get(server)?.coolingUntil

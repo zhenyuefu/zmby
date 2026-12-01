@@ -11,7 +11,7 @@ import kotlinx.coroutines.sync.withPermit
 /** One whole-series directory, loaded a season at a time; failures never mean an empty season. */
 data class SeriesDirectory(
     val seasons: Set<Int> = emptySet(),
-    val pages: Map<Int, List<CatalogEpisode>> = emptyMap(),
+    val pages: Map<Int, CatalogSeasonPage> = emptyMap(),
     val failed: Set<Int> = emptySet(),
 ) {
     val unresolved: Set<Int> get() = seasons - pages.keys
@@ -21,8 +21,8 @@ data class SeriesDirectory(
 fun seriesDirectory(
     seasons: List<Int>,
     selected: Int,
-    cached: Map<Int, List<CatalogEpisode>> = emptyMap(),
-    load: suspend (Int) -> List<CatalogEpisode>,
+    cached: Map<Int, CatalogSeasonPage> = emptyMap(),
+    load: suspend (Int) -> CatalogSeasonPage,
 ): Flow<SeriesDirectory> = flow {
     val required = (listOf(selected) + seasons).filter { it >= 0 }.toSet()
     var state = SeriesDirectory(required, cached.filterKeys { it in required })

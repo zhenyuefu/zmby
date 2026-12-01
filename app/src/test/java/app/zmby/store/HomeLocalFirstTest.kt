@@ -19,6 +19,7 @@ import app.zmby.emby.EmbyClient
 import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -51,6 +52,51 @@ class HomeLocalFirstTest {
     private var now = 10_000_000L
 
     private fun count(path: String) = hits[path]?.get() ?: 0
+
+    @Test fun concurrentHomeRefreshAndProcessRestartShareFreshViews() = runBlocking {
+        now = System.currentTimeMillis()
+        val (home, servers) = feed()
+        kotlinx.coroutines.coroutineScope {
+            launch { home.refresh(servers, now = now) }
+            launch { home.refreshServer("s1", now = now) }
+        }
+        val (restarted, _) = feed()
+        restarted.refreshServer("s1", now = now)
+        assertEquals(1, count("views"))
+        assertEquals(1, count("latest"))
+        restarted.refreshServer("s1", force = true, now = now)
+        assertEquals(2, count("views"))
+    }
+
+    @Test fun optionalRowFailuresBackOffAndManualRefreshBypasses() = runBlocking {
+        val (home, servers) = feed()
+        browseStatus = 500
+        repeat(3) { home.refresh(servers, now = now) }
+        assertEquals(1, count("recent"))
+        assertEquals(false, registry.isCooling("s1"))
+        home.refresh(servers, force = true, now = now)
+        assertEquals(2, count("recent"))
+        browseStatus = 200
+        home.refresh(servers, now = now + 61_000)
+        assertEquals(3, count("recent"))
+        assertEquals("m1", home.rows(servers).first().latest.single().item.id)
+    }
+
+    @Test fun localStopIsInFirstWatchingEmissionWithoutServerLists() = runBlocking {
+        val (home, servers) = feed()
+        val store = LocalStore(db, kotlinx.serialization.json.Json { ignoreUnknownKeys = true }) { now }
+        val movie = app.zmby.emby.BaseItemDto(id = "film", type = "Movie", providerIds = mapOf("Tmdb" to "12"))
+        val ref = app.zmby.data.ServerItem("s1", movie)
+        val progress = app.zmby.emby.UserItemData(playbackPositionTicks = 123_000_000, lastPlayedDate = "2026-12-01T00:00:00Z")
+        val at = java.time.Instant.parse(progress.lastPlayedDate).toEpochMilli()
+        store.recordStop(ref, progress, at)
+        val card = home.rows(servers).first().watching.single()
+        assertEquals(12_300L, card.startMs)
+        assertEquals(ref.key, card.target?.key)
+        assertEquals(0, server.requestCount)
+        store.recordStop(ref, progress.copy(played = true, playbackPositionTicks = 0), at + 1)
+        assertEquals(emptyList<app.zmby.aggregate.WatchCard>(), home.rows(servers).first().watching)
+    }
 
     @Before fun start() {
         server.dispatcher = object : Dispatcher() {

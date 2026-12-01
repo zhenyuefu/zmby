@@ -93,6 +93,30 @@ object WatchingMerge {
         .thenBy { it.positionMs }
         .thenByDescending { it.order }
 
+    /** A confirmed film or episode has one local position across all its playable copies. */
+    fun latestPlayback(copies: List<ServerItem>, order: Map<String, Int>): app.zmby.emby.UserItemData? =
+        copies.mapNotNull { ref ->
+            val priority = order[ref.server] ?: return@mapNotNull null
+            val data = ref.item.userData ?: return@mapNotNull null
+            val kind = when {
+                data.played -> Kind.Finished
+                data.playbackPositionTicks > 0 -> Kind.Progress
+                else -> return@mapNotNull null
+            }
+            Event(ref.server, priority, ref.item, kind, time(data.lastPlayedDate), slot = null)
+        }.maxWithOrNull(newest)?.item?.userData
+
+    /** A catalogue slot may map to differently numbered episodes. Only its actual target and alternates identify that slot. */
+    fun resumeFor(cards: List<WatchCard>, confirmed: List<ServerItem>): ServerItem? {
+        val keys = confirmed.mapTo(hashSetOf()) { it.key }
+        return cards.firstNotNullOfOrNull { card ->
+            val target = card.target ?: return@firstNotNullOfOrNull null
+            target.takeIf { card.state == WatchState.Resume && (target.key in keys || card.alternates.any { it.key in keys } ||
+                (!card.series && !card.key.startsWith("item:") && confirmed.any { MetadataIdentity.same(it.item, target.item) } &&
+                    confirmed.none { MetadataIdentity.conflicts(it.item, target.item) })) }
+        }
+    }
+
     fun merge(
         sources: List<WatchSource>,
         rules: List<EpisodeMappingRule> = emptyList(),

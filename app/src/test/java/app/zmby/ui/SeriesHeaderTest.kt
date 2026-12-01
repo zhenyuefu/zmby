@@ -1,5 +1,9 @@
 package app.zmby.ui
 
+import app.zmby.catalog.CatalogSeason
+import app.zmby.ui.screens.DetailDisplay
+import app.zmby.ui.screens.SeriesShape
+import app.zmby.ui.screens.seriesHeading
 import app.zmby.emby.BaseItemDto
 import app.zmby.emby.UserItemData
 import app.zmby.ui.screens.currentEpisode
@@ -14,6 +18,37 @@ class SeriesHeaderTest {
         BaseItemDto(id = "e$n", name = "第 $n 集", type = "Episode", userData = UserItemData(playbackPositionTicks = positionTicks))
 
     private val season = (1..10).map { ep(it) }
+
+    private val series = DetailDisplay("长夜", "全剧故事", listOf("剧情"), 2018, null, 8.0, true, "series-art", null)
+
+    @Test fun `expanded heading and compact metadata follow the season in either direction`() {
+        val first = CatalogSeason(1, "第一季", 8, "2018-10-01", "第一季故事")
+        val second = CatalogSeason(2, "第二季", 6, "2022-09-01", "第二季故事", 9.0)
+        val shape = SeriesShape(seasons = listOf(first, second), season = 1, selectedSeason = first)
+        val opening = seriesHeading(series, shape, false)
+        assertEquals("长夜 · 第一季", opening.display.title)
+        assertEquals("2018 · 8 集 · 剧情", opening.meta)
+        val next = seriesHeading(series, shape.copy(season = 2, selectedSeason = second), false,
+            artwork = series.copy(logo = "season-logo", backdrop = "season-art"))
+        assertEquals("season-art", next.display.backdrop)
+        assertEquals("season-logo", next.display.logo)
+        assertEquals("第二季 · 2022 · 6 集 · 剧情 · 本季评分 9.0", next.meta)
+        assertEquals("第二季故事", next.display.overview)
+        assertEquals("第一季故事", seriesHeading(series, shape, false).display.overview)
+    }
+
+    @Test fun `specials with missing fields and unclassified entries cannot inherit the previous season`() {
+        val shape = SeriesShape(season = 0, selectedSeason = CatalogSeason(0, "", 0), episodeCount = 2)
+        val specials = seriesHeading(series, shape, false)
+        assertEquals("长夜 · 特别篇", specials.display.title)
+        assertEquals("2 集 · 剧情", specials.meta)
+        assertEquals("全剧简介 · 全剧故事", specials.display.overview)
+        assertNull(specials.display.year)
+        assertEquals(2023, seriesHeading(series, shape.copy(firstEpisodeYear = 2023), false).display.year)
+        val unclassified = seriesHeading(series, shape, true)
+        assertEquals(series, unclassified.display)
+        assertEquals("未归类 · 2018 · 剧情", unclassified.meta)
+    }
 
     @Test fun `the focused episode wins over the anchor`() {
         assertEquals("e8", currentEpisode(season, "e8", anchor = ep(7))?.id)

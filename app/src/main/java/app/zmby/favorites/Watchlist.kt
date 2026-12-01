@@ -7,10 +7,7 @@ import app.zmby.data.ServerItem
 import app.zmby.log.ZLog
 import app.zmby.store.LocalStore
 import app.zmby.store.WatchlistRow
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.stateIn
 
 /** 待看 sort orders (favorites spec): newest added first by default. */
 enum class WatchlistSort(val label: String) { Added("加入时间"), Title("片名"), Released("发行日期") }
@@ -61,8 +58,7 @@ object WatchlistLogic {
  * 待看 (favorites spec): purely local, never synced to a server and never written as an Emby
  * favourite; it lives in the store's `watchlist` table.
  */
-class Watchlist(private val library: Library, private val store: LocalStore, scope: CoroutineScope, private val clock: () -> Long = System::currentTimeMillis) {
-    val entries: StateFlow<List<WatchlistRow>> = store.watchlist.allFlow().stateIn(scope, SharingStarted.Eagerly, emptyList())
+class Watchlist(private val library: Library, private val store: LocalStore, val entries: StateFlow<List<WatchlistRow>>, private val clock: () -> Long = System::currentTimeMillis) {
 
     fun contains(ref: ServerItem): Boolean = entries.value.any { WatchlistLogic.matches(it, ref) }
 

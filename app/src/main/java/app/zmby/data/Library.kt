@@ -27,6 +27,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.Dispatchers
@@ -42,8 +43,11 @@ data class ServerItem(val server: String, val item: BaseItemDto) {
 }
 
 /** Playback reports are newer than a cached resource directory; a newer server report still wins. */
-fun ServerItem.withPlaybackProgress(progress: Map<String, app.zmby.emby.UserItemData>): ServerItem {
-    val local = progress[key] ?: return this
+fun ServerItem.withPlaybackProgress(progress: Map<String, app.zmby.emby.UserItemData>): ServerItem =
+    withPlaybackProgress(progress[key])
+
+internal fun ServerItem.withPlaybackProgress(local: app.zmby.emby.UserItemData?): ServerItem {
+    if (local == null) return this
     fun time(value: String?) = app.zmby.emby.embyTime(value)
     val serverTime = time(item.userData?.lastPlayedDate)
     val localTime = time(local.lastPlayedDate) ?: return this
@@ -51,6 +55,13 @@ fun ServerItem.withPlaybackProgress(progress: Map<String, app.zmby.emby.UserItem
     val data = (item.userData ?: app.zmby.emby.UserItemData()).copy(
         playbackPositionTicks = local.playbackPositionTicks, played = local.played, lastPlayedDate = local.lastPlayedDate)
     return copy(item = item.copy(userData = data))
+}
+
+fun BaseItemDto.withSharedPlayback(data: app.zmby.emby.UserItemData?): BaseItemDto {
+    if (data == null) return this
+    return copy(userData = (userData ?: app.zmby.emby.UserItemData()).copy(
+        playbackPositionTicks = if (data.played) 0 else data.playbackPositionTicks, played = data.played,
+        lastPlayedDate = data.lastPlayedDate, playedPercentage = data.playedPercentage))
 }
 
 /** Two sets of progress records by [ServerItem.key]: per key the one played last; one without a time loses. */
@@ -235,24 +246,35 @@ class Library(
         Unit
     }
 
-    private val viewsCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, List<BaseItemDto>>>()
+    private data class Views(val session: ServerSession, val at: Long, val items: List<BaseItemDto>)
+    private val viewsCache = java.util.concurrent.ConcurrentHashMap<String, Views>()
+    private val viewsLocks = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
 
-    /**
-     * The user's top-level libraries on [server]: kept in memory for ten minutes and in the store
-     * for offline starts, so home rows and browsing do not ask for them every time.
-     */
-    suspend fun views(server: String, force: Boolean = false): List<BaseItemDto> {
-        val now = System.currentTimeMillis()
-        viewsCache[server]?.takeIf { !force && now - it.first < VIEWS_TTL_MS }?.let { return it.second }
-        return try {
-            emby.views(session(server)).items.also { items ->
-                viewsCache[server] = now to items
-                store?.putList("views:$server", server, items)
+    suspend fun views(server: String, force: Boolean = false): List<BaseItemDto> = withContext(Dispatchers.Default) {
+        val observed = viewsCache[server]
+        viewsLocks.getOrPut(server) { kotlinx.coroutines.sync.Mutex() }.withLock {
+            val session = session(server)
+            val now = System.currentTimeMillis()
+            val current = viewsCache[server]?.takeIf { it.session == session }
+            if (current != null && (!force || current !== observed) && now - current.at in 0 until VIEWS_TTL_MS)
+                return@withLock current.items
+            val key = "views:$server"
+            val cached = if (current == null) store?.list(key) else null
+            if (!force && cached != null && now - cached.fetchedAt in 0 until VIEWS_TTL_MS) {
+                val items = cached.items.map { it.item }
+                viewsCache[server] = Views(session, cached.fetchedAt, items)
+                return@withLock items
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            store?.list("views:$server")?.items?.map { it.item }?.takeIf { it.isNotEmpty() } ?: throw e
+            try {
+                emby.views(session).items.also { items ->
+                    store?.putList(key, server, items)
+                    viewsCache[server] = Views(session, now, items)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                current?.items ?: cached?.items?.map { it.item } ?: throw e
+            }
         }
     }
 

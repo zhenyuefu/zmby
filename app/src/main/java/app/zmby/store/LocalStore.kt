@@ -1,8 +1,10 @@
 package app.zmby.store
 
+import androidx.room.withTransaction
 import app.zmby.media.displayPath
 import app.zmby.media.forDisplayCache
 
+import app.zmby.data.withPlaybackProgress
 import app.zmby.data.ServerItem
 import app.zmby.emby.BaseItemDto
 import app.zmby.emby.MediaSourceInfo
@@ -110,10 +112,12 @@ class LocalStore(val db: ZmbyDatabase, private val json: Json, private val clock
 
     /** Lists by key, decoded; missing keys come back empty with fetchedAt 0. */
     fun listsFlow(keys: List<String>): Flow<Map<String, CachedList>> =
-        kotlinx.coroutines.flow.combine(lists.listsFlow(keys), lists.entriesFlow(keys)) { metas, entries -> metas to entries }
+        if (keys.isEmpty()) kotlinx.coroutines.flow.flowOf(emptyMap()) else kotlinx.coroutines.flow.combine(lists.listsFlow(keys), lists.entriesFlow(keys)) { metas, entries -> metas to entries }
             .distinctUntilChanged()
             .map { (metas, entries) -> assemble(keys, metas, entries) }
             .flowOn(Dispatchers.Default)
+
+    suspend fun fetchedAt(keys: List<String>): Map<String, Long> = lists.metadata(keys).associate { it.listKey to it.fetchedAt }
 
     suspend fun list(key: String): CachedList? {
         val meta = lists.list(key) ?: return null
@@ -173,6 +177,22 @@ class LocalStore(val db: ZmbyDatabase, private val json: Json, private val clock
         return works.instancesFlow(refs.map { it.item.id }.distinct()).map { rows ->
             rows.filter { "${it.serverId}:${it.itemId}" in keys }
                 .mapNotNull { row -> decode(row)?.let { ref -> ref.item.userData?.let { ref.key to it } } }.toMap()
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+    }
+
+    /** Local candidates even when the server holding the newest play is offline or its versions are still loading. */
+    fun playbackCopies(refs: List<ServerItem>, confirmed: List<ServerItem>): Flow<List<ServerItem>> {
+        if (refs.isEmpty()) return kotlinx.coroutines.flow.flowOf(emptyList())
+        val exact = refs.mapTo(hashSetOf()) { it.key }
+        val films = confirmed.filter { it.item.type == "Movie" }
+        val workKeys = films.flatMap { ref ->
+            MetadataIdentity.ids(ref.item).map { (provider, id) -> "movie:$provider:$id" }
+        }.distinct()
+        return works.playbackCopies(refs.map { it.server }.distinct(), refs.map { it.item.id }.distinct(), workKeys).map { rows ->
+            rows.mapNotNull(::reportedItem).filter { ref ->
+                ref.key in exact || films.any { MetadataIdentity.same(it.item, ref.item) } &&
+                    films.none { MetadataIdentity.conflicts(it.item, ref.item) }
+            }
         }.distinctUntilChanged().flowOn(Dispatchers.Default)
     }
 
@@ -239,6 +259,22 @@ class LocalStore(val db: ZmbyDatabase, private val json: Json, private val clock
     suspend fun putReport(server: String, itemId: String, positionTicks: Long, played: Boolean, at: Long = clock()) {
         reports.put(ProgressReportRow(server, itemId, if (played) 0 else positionTicks, played, at))
         reports.prune(REPORTS_KEPT)
+    }
+
+    suspend fun recordStop(ref: ServerItem, data: app.zmby.emby.UserItemData, at: Long) = db.withTransaction {
+        putItems(ref.server, listOf(ref.item.copy(userData = data)))
+        putReport(ref.server, ref.item.id, data.playbackPositionTicks, data.played, at)
+    }
+
+    fun reportedWatching(servers: List<String>): Flow<List<ServerItem>> =
+        reports.watching(servers, REPORTS_KEPT).map { rows -> rows.mapNotNull(::reportedItem) }
+            .distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    private fun reportedItem(row: ReportedItem): ServerItem? {
+        val ref = decode(row.instance) ?: return null
+        val at = row.reportAt ?: return ref
+        val report = ProgressReportRow(ref.server, ref.item.id, row.reportTicks ?: 0, row.reportPlayed == true, at)
+        return ref.withPlaybackProgress(report.userData())
     }
 
     /** The newest [limit] reports by [app.zmby.data.ServerItem.key], oldest first. */

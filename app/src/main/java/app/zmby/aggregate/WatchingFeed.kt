@@ -39,16 +39,17 @@ class WatchingFeed(private val library: Library, private val fanOut: FanOut, pri
             val watched = servers.associateWith { s -> seriesIn(s, lists) }
             val dirKeys = watched.flatMap { (s, ids) -> ids.map { episodesKey(s, it) } }
             combine(store.listsFlow(dirKeys), store.watchingHidden.observe(), store.episodeMappings.observeAll(),
-                store.db.progressReports().observeRecent(512)) { dirs, hidden, rules, reports ->
-                val local = reports.associate { it.key to it.userData() }
+                store.reportedWatching(servers)) { dirs, hidden, rules, reports ->
+                val local = reports.mapNotNull { ref -> ref.item.userData?.let { ref.key to it } }.toMap()
+                val byServer = reports.groupBy { it.server }
                 fun watchedItems(list: CachedList?) = list?.items.orEmpty().map { it.withPlaybackProgress(local).item }
                 val sources = servers.map { s ->
                     WatchSource(
                         server = s,
                         order = order[s] ?: Int.MAX_VALUE,
-                        resume = watchedItems(lists[resumeKey(s)]),
+                        resume = watchedItems(lists[resumeKey(s)]) + byServer[s].orEmpty().map { it.item },
                         nextUp = watchedItems(lists[nextUpKey(s)]),
-                        played = watchedItems(lists[playedKey(s)]),
+                        played = watchedItems(lists[playedKey(s)]) + byServer[s].orEmpty().map { it.item },
                         series = items(lists[seriesKey(s)]).associateBy { it.id },
                         episodes = watched[s].orEmpty().associateWith { watchedItems(dirs[episodesKey(s, it)]) }.filterValues { it.isNotEmpty() },
                     )
@@ -80,17 +81,16 @@ class WatchingFeed(private val library: Library, private val fanOut: FanOut, pri
         }
         refreshedAt.set(now)
         coroutineScope {
-            launch { collect(servers, "resume") { s -> library.resume(s).map { it.item } }.forEach { (s, items) -> store.putList(resumeKey(s), s, items) } }
-            launch { collect(servers, "next up") { s -> library.nextUp(s).map { it.item } }.forEach { (s, items) -> store.putList(nextUpKey(s), s, items) } }
-            launch { collect(servers, "played") { s -> library.recentlyPlayed(s) }.forEach { (s, items) -> store.putList(playedKey(s), s, items) } }
+            launch { collect(servers, "resume", { s -> library.resume(s).map { it.item } }) { s, items -> store.putList(resumeKey(s), s, items) } }
+            launch { collect(servers, "next up", { s -> library.nextUp(s).map { it.item } }) { s, items -> store.putList(nextUpKey(s), s, items) } }
+            launch { collect(servers, "played", { s -> library.recentlyPlayed(s) }) { s, items -> store.putList(playedKey(s), s, items) } }
         }
         refreshSeries(servers)
     }
 
     private suspend fun refreshSeries(servers: List<String>) {
         val lists = store.listsFlow(servers.flatMap { listOf(resumeKey(it), nextUpKey(it), playedKey(it)) }).first()
-        collect(servers.filter { seriesIn(it, lists).isNotEmpty() }, "series") { s -> library.itemsByIds(s, seriesIn(s, lists)) }
-            .forEach { (s, items) -> store.putList(seriesKey(s), s, items) }
+        collect(servers.filter { seriesIn(it, lists).isNotEmpty() }, "series", { s -> library.itemsByIds(s, seriesIn(s, lists)) }) { s, items -> store.putList(seriesKey(s), s, items) }
         val all = store.listsFlow(servers.map(::seriesKey)).first() + lists
         // The series being watched (part-way or next up somewhere), by external ID across servers.
         fun ids(s: String, seriesId: String) = all[seriesKey(s)]?.items?.firstOrNull { it.item.id == seriesId }?.item?.let(::externalIds).orEmpty()
@@ -154,16 +154,14 @@ class WatchingFeed(private val library: Library, private val fanOut: FanOut, pri
         RemoveOutcome(failed, hidden = !everyServerFailed)
     }
 
-    private suspend fun <T> collect(servers: List<String>, what: String, call: suspend (String) -> T): List<Pair<String, T>> {
-        val out = mutableListOf<Pair<String, T>>()
+    private suspend fun <T> collect(servers: List<String>, what: String, call: suspend (String) -> T, save: suspend (String, T) -> Unit) {
         fanOut.run(servers, FanOut.LIST_TIMEOUT_MS) { call(it) }.collect { o ->
             when (o) {
-                is Outcome.Ok -> synchronized(out) { out += o.server to o.value }
+                is Outcome.Ok -> save(o.server, o.value)
                 is Outcome.Failed -> ZLog.w(TAG, "$what without ${library.status(o.server)?.name ?: o.server}: ${if (o.timedOut) "timed out" else o.error.message}")
                 is Outcome.Skipped -> ZLog.d(TAG, "$what skips ${library.status(o.server)?.name} (cooling down)")
             }
         }
-        return out
     }
 
     private fun items(list: CachedList?): List<BaseItemDto> = list?.items.orEmpty().map { it.item }

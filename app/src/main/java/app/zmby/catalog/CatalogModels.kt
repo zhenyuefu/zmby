@@ -22,7 +22,10 @@ data class CatalogPerson(val source: String, val id: String, val name: String, v
     val key: String get() = "$source:$id"
 }
 @Serializable
-data class CatalogSeason(val number: Int, val title: String, val episodes: Int, val date: String? = null)
+data class CatalogSeason(val number: Int, val title: String, val episodes: Int, val date: String? = null,
+    val overview: String? = null, val rating: Double? = null)
+
+data class CatalogSeasonPage(val episodes: List<CatalogEpisode>, val season: CatalogSeason? = null)
 @Serializable
 data class CatalogEpisode(val id: String, val season: Int, val number: Int?, val title: String, val overview: String = "", val image: String? = null, val date: String? = null)
 @Serializable

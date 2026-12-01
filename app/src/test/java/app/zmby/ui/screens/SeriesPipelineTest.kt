@@ -4,6 +4,7 @@ import app.zmby.aggregate.Outcome
 import app.zmby.catalog.CatalogEpisode
 import app.zmby.catalog.CatalogId
 import app.zmby.catalog.CatalogSeason
+import app.zmby.catalog.CatalogSeasonPage
 import app.zmby.catalog.CatalogWork
 import app.zmby.catalog.EpisodeIdentity
 import app.zmby.catalog.EpisodeIdentityState
@@ -67,15 +68,16 @@ class SeriesPipelineTest {
             return episodes[season.id].orEmpty()
         }
         override suspend fun nextUp(server: String, seriesId: String) = next
-        override suspend fun catalogEpisodes(work: CatalogWork, season: Int): List<CatalogEpisode> {
+        override suspend fun seasonPage(work: CatalogWork, season: Int): CatalogSeasonPage {
             catalogCalls += season
             if (catalogDelayMs > 0) kotlinx.coroutines.delay(catalogDelayMs)
-            return catalogPages[season] ?: throw IOException("no page")
+            return CatalogSeasonPage(catalogPages[season] ?: throw IOException("no page"))
         }
         override fun resources(targets: List<String>, work: CatalogWork, fallback: ServerItem?) = resourceFlow
         override suspend fun episodeIdentity(work: CatalogWork, item: BaseItemDto, refresh: Boolean) = EpisodeIdentity(EpisodeIdentityState.NotFound)
         override fun mappings(workKey: String): Flow<List<EpisodeMappingRule>> = flowOf(emptyList())
         override fun landscapeImage(ref: ServerItem): String? = null
+        override val watchOrder = kotlinx.coroutines.flow.flowOf(mapOf("s" to 0))
         override val metadataOrder: Flow<List<app.zmby.data.SourceRules.MetaSource>> = flowOf(emptyList())
         override fun coolingUntil(server: String) = cooling
     }
@@ -130,6 +132,27 @@ class SeriesPipelineTest {
         assertNull(h.pipeline.currentKey.value)
         assertEquals(listOf("e3"), data.episodes.map { it.item.id })
         h.close()
+    }
+
+    @Test fun `server season selection changes header data even when no episode lists are available`() = runTest {
+        val fake = Fake().apply {
+            seasons = listOf(season("s1", 1).copy(productionYear = 2018, overview = "旧案"),
+                season("s2", 2).copy(premiereDate = "2022-10-02", overview = "重逢", childCount = 6))
+        }
+        val h = Harness(this, fake)
+        try {
+            advanceUntilIdle()
+            assertEquals("旧案", h.pipeline.shape.value.selectedSeason?.overview)
+            h.pipeline.chooseSeason(2)
+            advanceUntilIdle()
+            val second = h.pipeline.shape.value
+            assertEquals("s2", second.serverSeason?.id)
+            assertEquals(CatalogSeason(2, "第 2 季", 6, "2022-10-02", "重逢"), second.selectedSeason)
+            h.pipeline.chooseSeason(1)
+            advanceUntilIdle()
+            assertEquals("2018", h.pipeline.shape.value.selectedSeason?.date)
+            assertEquals(1, fake.seasonCalls)
+        } finally { h.close() }
     }
 
     @Test fun `a work known only by its external IDs, catalogue configured or not, lists the server's seasons`() = runTest {

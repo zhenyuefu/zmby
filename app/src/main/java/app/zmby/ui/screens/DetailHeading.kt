@@ -81,7 +81,7 @@ internal fun DetailHeadingSlots(heading: DetailHeadingState) {
 
 /** One Logo and metadata row travel from the hero to the glass bar; neither is swapped or reloaded. */
 @Composable
-internal fun CompactHeader(heading: DetailHeadingState, display: DetailDisplay, meta: String, playLabel: String?, ratings: app.zmby.ratings.ExternalRatings? = null) {
+internal fun CompactHeader(heading: DetailHeadingState, display: DetailDisplay, meta: String, playLabel: String?, ratings: app.zmby.ratings.ExternalRatings? = null, ratingsScope: String? = null) {
     val density = heading.density
     Box(Modifier.fillMaxSize()) {
         Box(Modifier.fillMaxWidth().height(140.dp)
@@ -106,7 +106,7 @@ internal fun CompactHeader(heading: DetailHeadingState, display: DetailDisplay, 
                 scaleY = frame.metaScale
             }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                 Text(meta, fontSize = 22.sp, color = Z.textPrimary.copy(alpha = 0.78f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                RatingBadges(display, ratings)
+                RatingBadges(display, ratings, ratingsScope)
             }
         }
         Row(Modifier.align(Alignment.TopEnd).padding(end = 80.dp, top = 56.dp)
@@ -151,8 +151,10 @@ private const val TRAILER_HOLD_AT = 0.1f
  * after the page, so they appear without moving what is already there.
  */
 @Composable
-internal fun RatingBadges(display: DetailDisplay, ratings: app.zmby.ratings.ExternalRatings?) {
-    ratingBadges(display.rating, display.ratingTmdb, ratings).forEach { b ->
+internal fun RatingBadges(display: DetailDisplay, ratings: app.zmby.ratings.ExternalRatings?, scope: String? = null) {
+    val badges = ratingBadges(display.rating, display.ratingTmdb, ratings)
+    if (scope != null && badges.isNotEmpty()) Text(scope, fontSize = 18.sp, color = Z.textSecondary, maxLines = 1)
+    badges.forEach { b ->
         app.zmby.ui.components.RatingBadge(b.value, label = b.label, glyph = b.glyph, spoken = b.spoken)
     }
 }

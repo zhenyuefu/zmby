@@ -185,6 +185,10 @@ class EmbyClientTest {
         assertEquals("lib", fallback.queryParameter("ParentId"))
         assertEquals("1", fallback.queryParameter("Limit"))
         assertEquals(null, fallback.queryParameter("IncludeItemTypes"))
+        server.enqueue(MockResponse().setBody("[]"))
+        client.latest(session, "lib", 1)
+        assertEquals(null, server.takeRequest().requestUrl!!.queryParameter("IncludeItemTypes"))
+        assertEquals(3, server.requestCount)
     }
 
     @Test

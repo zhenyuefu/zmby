@@ -24,6 +24,7 @@ class PlaybackMonitorTest {
         val monitor = PlaybackMonitor(player, Recorder(), 0, null, config = config, now = { testScheduler.currentTime }, reportScope = this)
         val job = launch { monitor.watch() }
         advanceTimeBy(181_000)
+        assertTrue(player.polls in 100..115)
         assertFalse(monitor.started)
         val menuExit = ZidooResult(900, 1_000, "playback_completion")
         assertEquals(PlaybackOutcome(null, false), monitor.outcome(menuExit))
@@ -107,7 +108,8 @@ class PlaybackMonitorTest {
     private class FakePlayer : PlayerStatusSource {
         var status: ZidooStatus? = null
         val seeks = mutableListOf<Long>()
-        override suspend fun status() = status
+        var polls = 0
+        override suspend fun status() = status.also { polls++ }
         override suspend fun seekTo(positionMs: Long): Boolean {
             seeks += positionMs
             status = status?.copy(positionMs = positionMs)

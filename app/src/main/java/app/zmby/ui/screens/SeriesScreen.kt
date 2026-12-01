@@ -133,7 +133,7 @@ fun SeriesScreen(nav: Nav, server: String, seriesId: String, episodeId: String? 
             val selected = selection.selected(view)
             pick(row.key)
             if (row.key == view.shown?.key && selected != null) playVersion(selected, selected.item.resumeMs, view.versions)
-            else row.resources.firstOrNull()?.let { play(context, it, it.item.resumeMs, launch = player::launch) }
+            else row.resources.firstOrNull()?.let { play(context, it, row.item.resumeMs, launch = player::launch) }
         }
     }
     if (s == null || canonical == null && !fallbackReady) {
@@ -145,6 +145,10 @@ fun SeriesScreen(nav: Nav, server: String, seriesId: String, episodeId: String? 
     val companion by vm.companion.collectAsStateWithLifecycle()
     val catalogs = remember(canonical, companion) { catalogsOf(canonical, companion) }
     val display = remember(catalogs, ref, sourceRows) { MetadataMerge.display(app.sources.metadata(), catalogs, listOf(ref)) { app.display(it) } }
+    val seasonHeader = remember(display, shape, unsorted, server) {
+        val seasonRef = shape.serverSeason?.let { ServerItem(server, it) }
+        seriesHeading(display, shape, unsorted, seasonRef?.let(app::display))
+    }
     val castSource = remember(catalogs, ref, sourceRows) { MetadataMerge.cast(app.sources.metadata(), catalogs, listOf(ref)) }
     var rowSeason by rememberSaveable { mutableIntStateOf(-1) }
     LaunchedEffect(seasonNumber) {
@@ -181,7 +185,7 @@ fun SeriesScreen(nav: Nav, server: String, seriesId: String, episodeId: String? 
     // The header's 预告片 button opens it full screen with sound (ui-spec §2.23).
     val fullTrailer = rememberFullTrailer()
     DetailTrailerHost(vm, trailer, heading, fullTrailer)
-    BackdropProvider(display.backdrop, rememberDetailScrims(heading, series = true, trailer = trailer)) {
+    BackdropProvider(seasonHeader.display.backdrop, rememberDetailScrims(heading, series = true, trailer = trailer)) {
       ActionFeedbackHost(Modifier.fillMaxSize()) {
         BackdropLayer(Modifier.fillMaxSize(), blurProgress = { heading.backdropProgress }, trailer = trailer)
         // Section changes align the context row; inner card focus must not move the whole page.
@@ -191,7 +195,7 @@ fun SeriesScreen(nav: Nav, server: String, seriesId: String, episodeId: String? 
           @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
           androidx.compose.runtime.CompositionLocalProvider(androidx.compose.foundation.gestures.LocalBringIntoViewSpec provides defaultScrollSpec) {
             Column(Modifier.fillMaxWidth()) {
-                SeriesHeaderHost(vm, selection, ref, display, heading, recCopies, directoryWork,
+                SeriesHeaderHost(vm, selection, ref, seasonHeader.display, heading, recCopies, directoryWork,
                     playVersion = ::playVersion,
                     playButton = playButton,
                     initialFocusKey = seriesId, onFocusChanged = { if (it) accordion.showHeader() },
@@ -225,10 +229,7 @@ fun SeriesScreen(nav: Nav, server: String, seriesId: String, episodeId: String? 
           }
         }
         }
-        SeriesCompactHeader(vm, selection, heading, display,
-            listOfNotNull(display.year?.toString(), display.genres.take(2).joinToString(" · ").ifEmpty { null },
-                if (seasons.isNotEmpty()) "${seasons.size} 季" else null,
-                if (shape.episodeCount > 0 && seasons.size == 1) "${shape.episodeCount} 集" else null).joinToString(" · "))
+        SeriesCompactHeader(vm, selection, heading, seasonHeader)
         marking?.let { SegmentMarksPanel(it.server, it.item, onDismiss = { marking = null }) }
         DanmuPanelHost(danmu)
         DetailFullTrailer(vm, fullTrailer, display.title, trailer)
@@ -452,15 +453,39 @@ private fun SeriesTracksHost(vm: SeriesViewModel, selection: EpisodeSelection, a
     }
 }
 
+internal data class SeriesHeading(val display: DetailDisplay, val meta: String, val hasSeason: Boolean)
+
+/** The same title, season and metadata travel from the expanded header to the top bar. */
+internal fun seriesHeading(series: DetailDisplay, shape: SeriesShape, unsorted: Boolean, artwork: DetailDisplay? = null): SeriesHeading {
+    val season = shape.selectedSeason?.takeUnless { unsorted }
+    if (season == null) {
+        val meta = listOfNotNull("未归类".takeIf { unsorted }, series.year?.toString(),
+            series.genres.take(2).joinToString(" · ").ifEmpty { null }).joinToString(" · ")
+        return SeriesHeading(series, meta, false)
+    }
+    val label = season.title.takeIf { it.isNotBlank() } ?: if (season.number == 0) "特别篇" else "第 ${season.number} 季"
+    val year = season.date?.take(4)?.toIntOrNull() ?: shape.firstEpisodeYear
+    val count = season.episodes.takeIf { it > 0 } ?: shape.episodeCount.takeIf { it > 0 }
+    val genres = shape.serverSeason?.genres.orEmpty().ifEmpty { series.genres }
+    val logo = artwork?.logo ?: series.logo
+    val title = if (logo == null) "${series.title} · $label" else series.title
+    val meta = listOfNotNull(label.takeIf { logo != null }, year?.toString(), count?.let { "$it 集" }, genres.take(2).joinToString(" · ").ifEmpty { null },
+        season.rating?.takeIf { it > 0 }?.let { "本季评分 %.1f".format(java.util.Locale.ROOT, it) }).joinToString(" · ")
+    val overview = season.overview?.takeIf { it.isNotBlank() }
+        ?: series.overview?.takeIf { it.isNotBlank() }?.let { "全剧简介 · $it" }
+    return SeriesHeading(series.copy(title = title, year = year, overview = overview, genres = genres,
+        backdrop = artwork?.backdrop ?: series.backdrop, logo = logo), meta, true)
+}
+
 @Composable
-private fun SeriesCompactHeader(vm: SeriesViewModel, selection: EpisodeSelection, heading: DetailHeadingState, display: DetailDisplay, meta: String) {
+private fun SeriesCompactHeader(vm: SeriesViewModel, selection: EpisodeSelection, heading: DetailHeadingState, season: SeriesHeading) {
     TraceRecomposition("Series.compactHeader")
     val view by vm.episodeView.collectAsStateWithLifecycle()
     val shown = view.shown
     val playItem = selection.selected(view)?.item
     val ratings by vm.ratings.collectAsStateWithLifecycle()
-    CompactHeader(heading, display, meta,
-        if (shown != null && playItem != null) seriesPlayLabel(episodeCode(shown.item), resumeMsOf(playItem), remainingLabel(playItem)) else null, ratings)
+    CompactHeader(heading, season.display, season.meta,
+        if (shown != null && playItem != null) seriesPlayLabel(episodeCode(shown.item), resumeMsOf(playItem), remainingLabel(playItem)) else null, ratings, ratingsScope = "全剧".takeIf { season.hasSeason })
 }
 
 /** 快速选集 with the episode the page is on; subscribes only while it is open. */

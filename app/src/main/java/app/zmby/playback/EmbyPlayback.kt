@@ -131,20 +131,24 @@ class PlaybackPreparer(
     private val knownDiscs = MutableStateFlow<Map<String, DiscFormat>>(emptyMap())
     val discFormats = knownDiscs.asStateFlow()
 
-    private suspend fun resolveDisc(
-        session: ServerSession, itemId: String, source: MediaSourceInfo, url: String, shown: MediaSourceInfo? = null,
-    ): DiscFormat? {
-        val key = "${session.id}:$itemId:${source.id}"
-        val format = discFormat(source) ?: shown?.let(::discFormat) ?: knownDiscs.value[key]
-            ?: if (source.needsDiscProbe() || shown?.needsDiscProbe() == true)
-                probe.redirectDiscFormat(url, client.identity(session).userAgent) else null
-        if (format != null && session.id.isNotBlank()) rememberDisc(key, format)
-        return format
+    private data class DiscKey(val session: ServerSession, val item: String, val source: String)
+    private val inspections = app.zmby.net.RequestCache<DiscKey, DiscInspection?>(256, { answer ->
+        when {
+            answer == null -> 0L
+            answer.recognized -> 10 * 60_000L
+            else -> 15_000L
+        }
+    })
+
+    private suspend fun inspect(session: ServerSession, item: String, source: String, load: suspend () -> DiscInspection?): DiscFormat? {
+        val answer = inspections.get(DiscKey(session, item, source), load)
+        if (answer?.recognized == true && session.id.isNotBlank()) rememberDisc("${session.id}:$item:$source", answer.format)
+        return answer?.format
     }
 
-    private fun rememberDisc(key: String, format: DiscFormat) {
+    private fun rememberDisc(key: String, format: DiscFormat?) {
         knownDiscs.update { old ->
-            if (old[key] == format) old else old.toMutableMap().apply {
+            if (old[key] == format) old else if (format == null) old - key else old.toMutableMap().apply {
                 if (size >= 256 && key !in this) remove(keys.first())
                 put(key, format)
             }
@@ -152,17 +156,19 @@ class PlaybackPreparer(
     }
 
     suspend fun inspectSelectedDisc(session: ServerSession, itemId: String, shown: MediaSourceInfo) {
-        val key = "${session.id}:$itemId:${shown.id}"
-        discFormat(shown)?.let {
-            if (session.id.isNotBlank()) rememberDisc(key, it)
+        discFormat(shown)?.let { format ->
+            inspections.invalidate(DiscKey(session, itemId, shown.id))
+            inspect(session, itemId, shown.id) { DiscInspection(format) }
             return
         }
-        if (!shown.needsDiscProbe() || key in knownDiscs.value) return
-        val info = client.playbackInfo(session, itemId, 0, shown.id, isPlayback = false)
-        val source = info.mediaSources.firstOrNull { it.id == shown.id && !it.loadingResource } ?: return
-        val url = StreamUrls.direct(session.baseUrl, source, session.accessToken) ?: client.streamUrl(session, itemId, source, info.playSessionId)
-        val checked = if (discFormat(source) == null) checkedUrl(session, url) else url
-        resolveDisc(session, itemId, source, checked, shown)
+        if (!shown.needsDiscProbe()) return
+        inspect(session, itemId, shown.id) {
+            val info = client.playbackInfo(session, itemId, 0, shown.id, isPlayback = false)
+            val source = info.mediaSources.firstOrNull { it.id == shown.id && !it.loadingResource } ?: return@inspect null
+            discFormat(source)?.let { return@inspect DiscInspection(it) }
+            val url = StreamUrls.direct(session.baseUrl, source, session.accessToken) ?: client.streamUrl(session, itemId, source, info.playSessionId)
+            probe.inspectDisc(checkedUrl(session, url), client.identity(session).userAgent)
+        }
     }
 
     suspend fun prepare(
@@ -200,7 +206,10 @@ class PlaybackPreparer(
         val tracks = TrackPreference.choose(source, picked, audioLanguage, subtitleLanguage, item.originalLanguage ?: images.originalLanguage, preferStyledSubtitles)
         val direct = StreamUrls.direct(session.baseUrl, source, session.accessToken)
         val directUrl = checkedUrl(session, direct ?: client.streamUrl(session, item.id, source, info.playSessionId))
-        val disc = resolveDisc(session, item.id, source, directUrl, item.mediaSources.firstOrNull { it.id == source.id })
+        val shown = item.mediaSources.firstOrNull { it.id == source.id }
+        val disc = discFormat(source) ?: shown?.let(::discFormat) ?: if (source.needsDiscProbe() || shown?.needsDiscProbe() == true) {
+            inspect(session, item.id, source.id) { probe.inspectDisc(directUrl, client.identity(session).userAgent) }
+        } else null
         val iso = disc == DiscFormat.Iso
         // Preserve the signed upstream URL. The Zidoo identifies HTTP images by the player-facing path.
         val needsIsoAlias = iso && directUrl.toHttpUrlOrNull()?.encodedPath?.endsWith(".iso", ignoreCase = true) != true

@@ -227,6 +227,27 @@ class CatalogRepositoryTest {
             language = "zh-TW"; assertNull(repo.cached(ref)); assertNull(repo.recent(ref))
         }
     }
+    @Test fun `season heading uses cached work summaries then enriches from the existing episode response`() = runBlocking {
+        MockWebServer().use { server ->
+            val dao = MemoryCache()
+            server.enqueue(MockResponse().setBody(detail.replace("\"episode_count\":5", "\"episode_count\":5,\"overview\":\"季简介\",\"air_date\":\"2022-01-02\"")))
+            server.enqueue(MockResponse().setBody(images))
+            val api = CatalogHttp(OkHttpClient(), dao, { "test" }, server.url("/3/").toString())
+            val repo = CatalogRepository(api, dao, { "zh-CN" }, { "zh-CN" }, { "zh-CN" }, { false })
+            val ref = CatalogId("tmdb", "tv", "10")
+            val work = repo.work(ref)
+            val summary = repo.cached(ref)!!.seasons.single { it.number == 2 }
+            assertEquals("季简介", summary.overview)
+            assertEquals("2022-01-02", summary.date)
+            server.enqueue(MockResponse().setBody("""{"name":"第二季","vote_average":8.5,"episodes":[{"id":201,"episode_number":1}]}"""))
+            val page = repo.seasonPage(work, 2)
+            assertEquals(summary.copy(title = "第二季", rating = 8.5), page.season)
+            assertEquals(1, page.episodes.size)
+            assertEquals(page.episodes, repo.episodes(work, 2))
+            assertEquals(3, server.requestCount)
+        }
+    }
+
     @Test fun `failed refresh preserves cached responses and cancellation is not swallowed`() = runBlocking {
         MockWebServer().use { server ->
             val dao = MemoryCache(); var now = 1L

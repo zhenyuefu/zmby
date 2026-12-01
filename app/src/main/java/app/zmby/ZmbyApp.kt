@@ -24,6 +24,7 @@ import app.zmby.data.SegmentProvider
 import app.zmby.data.SourceFeature
 import app.zmby.store.ZmbyDatabase
 import coil.disk.DiskCache
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.first
 import app.zmby.playback.StreamProbe
 import app.zmby.playback.StreamRelay
@@ -131,6 +132,8 @@ class ZmbyApp : Application(), ImageLoaderFactory {
     lateinit var store: LocalStore
         private set
     /** 待看: purely local. */
+    internal lateinit var homeLocalRows: app.zmby.ui.screens.HomeLocalRows
+        private set
     lateinit var watchlist: Watchlist
         private set
     /** 设置 › 数据来源: which servers each feature asks. */
@@ -218,14 +221,11 @@ class ZmbyApp : Application(), ImageLoaderFactory {
     private val _recentProgress = MutableStateFlow<Map<String, app.zmby.emby.UserItemData>>(emptyMap())
     val recentProgress: StateFlow<Map<String, app.zmby.emby.UserItemData>> = _recentProgress.asStateFlow()
 
-    private fun noteProgress(ref: ServerItem, data: app.zmby.emby.UserItemData) {
+    private suspend fun noteProgress(ref: ServerItem, data: app.zmby.emby.UserItemData) {
         _recentProgress.update { (it - ref.key + (ref.key to data)).entries.toList().takeLast(RECENT_PROGRESS).associate { row -> row.toPair() } }
         if (ref.server == "catalog") return
         val at = data.lastPlayedDate?.let { runCatching { java.time.Instant.parse(it).toEpochMilli() }.getOrNull() } ?: System.currentTimeMillis()
-        appScope.launch(Dispatchers.IO) {
-            runCatching { store.putReport(ref.server, ref.item.id, data.playbackPositionTicks, data.played, at) }
-                .onFailure { ZLog.w(TAG, "progress report not stored", it) }
-        }
+        store.recordStop(ref, data, at)
     }
 
     /**
@@ -368,7 +368,8 @@ class ZmbyApp : Application(), ImageLoaderFactory {
         library.searchScope = { sources.servers(SourceFeature.Search) }
         favorites = Favorites(this, library, fanOut, appScope, store, inSource = { sources.enabled(SourceFeature.Favorites, it) })
         favorites.load()
-        watchlist = Watchlist(library, store, appScope)
+        watchlist = Watchlist(library, store, store.watchlist.allFlow().stateIn(appScope))
+        homeLocalRows = app.zmby.ui.screens.HomeLocalRows(this)
         val segmentHttp = app.zmby.segments.SegmentHttp(http, "zmby/${BuildConfigCompat.versionName(this)}")
         segments = app.zmby.segments.SegmentRepository(
             markers = store.sources,
@@ -564,7 +565,6 @@ class ZmbyApp : Application(), ImageLoaderFactory {
                     played = played, playbackPositionTicks = 0, lastPlayedDate = java.time.Instant.now().toString())
                 suspend fun record(target: ServerItem) {
                     if (target.server == "catalog") store.putItems(target.server, listOf(target.item.copy(userData = data)))
-                    else store.recordProgress(target.server, target.item.id, 0, played)
                     library.invalidateDetail(target.server, target.item.id)
                     noteProgress(target, data)
                 }

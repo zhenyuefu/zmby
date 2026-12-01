@@ -173,8 +173,8 @@ class Settings(context: Context) {
     val browseQueries = string("browse_queries", "{}")
     /** What each server's browse grid supports ([BrowseFilters]), by "server|library|kind": probed, so not backed up. */
     val browseFilters = Pref(prefs, "browse_filters", "{}", { k, d -> getString(k, d) ?: d }, { k, v -> putString(k, v) })
-    /** The optional 待看 row on home (favorites spec), off by default. */
-    val showWatchlistRow = bool("home_watchlist", false)
+    /** The local 待看 row on home; an explicit choice survives upgrades. */
+    val showWatchlistRow = bool("home_watchlist", true)
     /** The home hero rotates through its titles (外观). */
     val heroRotates = bool("hero_rotates", true)
     /** IMDb trailers play behind the hero and the detail pages once loaded (设置 › 首页 › 预告片; trailer design). */

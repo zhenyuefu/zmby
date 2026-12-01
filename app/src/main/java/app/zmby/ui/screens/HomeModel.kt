@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import app.zmby.media.titleOf
@@ -91,14 +92,11 @@ internal const val TRAILER_REST_MS = 1_000L
 /** How long the trailer lookup waits for a hero title's full item (its provider IDs). */
 private const val HERO_DETAIL_WAIT_MS = 5_000L
 
+/** Start local subscriptions during background initialization, independently of the home screen and network. */
 @OptIn(ExperimentalCoroutinesApi::class)
-class HomeViewModel(private val app: ZmbyApp) : ViewModel() {
-    /**
-     * 在看 from 观看记录来源; 最新添加 from every enabled server (its media library
-     * switches decide which libraries).
-     */
-    private val servers = kotlinx.coroutines.flow.combine(app.registry.lineup, app.sources.rows) { list, _ ->
-        val enabled = list.filter { it.enabled }
+internal class HomeLocalRows(private val app: ZmbyApp) {
+    private val scope = kotlinx.coroutines.CoroutineScope(app.appScope.coroutineContext + kotlinx.coroutines.Dispatchers.Default)
+    val servers = kotlinx.coroutines.flow.combine(app.registry.lineup, app.sources.rows) { _, _ ->
         HomeServers(
             watch = app.sources.servers(SourceFeature.WatchHistory),
             // 首页与影视来源: a server hidden from home is left out of 全部.
@@ -108,9 +106,93 @@ class HomeViewModel(private val app: ZmbyApp) : ViewModel() {
         )
     }.distinctUntilChanged()
 
-    val rows: StateFlow<HomeRows> = servers
-        .flatMapLatest { app.home.rows(it) }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, HomeRows.EMPTY)
+    private val cached = servers.flatMapLatest { app.home.rows(it) }.shareIn(scope, SharingStarted.Eagerly, replay = 1)
+    val rows = cached.stateIn(scope, SharingStarted.Eagerly, HomeRows.EMPTY)
+    val cacheReady = cached.map { true }.stateIn(scope, SharingStarted.Eagerly, false)
+    suspend fun awaitCache() { cached.first() }
+
+    /** 在看 (ui-spec §2.18): the home row and the page; without 下一集 when the setting is off. */
+    val watching: StateFlow<List<WatchCard>> = kotlinx.coroutines.flow.combine(rows, app.settings.watchingIncludesNextUp.flow) { r, next ->
+        if (next) r.watching else r.watching.filter { it.state == WatchState.Resume }
+    }.flowOn(kotlinx.coroutines.Dispatchers.Default).stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    /** 首页来源: "" for 全部, else a server id (a deleted or hidden server falls back to 全部). */
+    val source: StateFlow<String> = kotlinx.coroutines.flow.combine(app.settings.homeSource.flow, servers) { id, s ->
+        id.takeIf { it in s.latest }.orEmpty()
+    }.distinctUntilChanged().stateIn(scope, SharingStarted.Eagerly, app.settings.homeSource.value)
+
+    /** The chosen server's own home; null for 全部. */
+    val serverHome: StateFlow<app.zmby.aggregate.ServerHome?> = source
+        .flatMapLatest { id -> if (id.isEmpty()) flowOf(null) else app.home.serverHome(id) }
+        .stateIn(scope, SharingStarted.Eagerly, null)
+
+    // ---- Per-row card models (performance plan RH ②③): each row subscribes to its own list.
+
+    private fun typeYear(item: BaseItemDto) = listOfNotNull(if (item.type == "Series") "剧集" else "电影", item.productionYear?.toString()).joinToString(" · ")
+
+    /** 最新添加 for the selected source, with 「n 个版本」 when several servers have the work. */
+    val latestRow: StateFlow<List<PosterModel>> = kotlinx.coroutines.flow.combine(rows, serverHome, app.settings.showLatestRow.flow, app.cardFaces.version) { r, own, show, _ ->
+        if (!show) emptyList() else (own?.recent?.take(24) ?: r.latest).map { ref ->
+            val count = if (own == null) r.latestCopies[ref.key] ?: 1 else 1
+            val face = app.cardFaces.face(ref)
+            PosterModel(ref.key, ref, face?.poster ?: app.library.primaryImage(ref), face?.title ?: titleOf(ref.item), typeYear(ref.item),
+                if (count > 1) "$count 个版本" else null, "latest:${ref.key}")
+        }
+    }.distinctUntilChanged().flowOn(kotlinx.coroutines.Dispatchers.Default).stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    /** 待看: the poster from the configured server order; OK picks a reachable copy at that moment. */
+    val watchlistRow: StateFlow<List<PosterModel>> = kotlinx.coroutines.flow.combine(app.watchlist.entries, app.registry.lineup, app.settings.showWatchlistRow.flow, app.cardFaces.version) { entries, lineup, show, _ ->
+        watchlistPosters(entries, lineup, show)
+    }.distinctUntilChanged().flowOn(kotlinx.coroutines.Dispatchers.Default).stateIn(scope, SharingStarted.Eagerly, watchlistPosters(app.watchlist.entries.value, app.registry.all, app.settings.showWatchlistRow.value))
+
+    private fun watchlistPosters(entries: List<app.zmby.store.WatchlistRow>, lineup: List<app.zmby.data.ServerStatus>, show: Boolean): List<PosterModel> =
+        if (!show) emptyList() else entries.map { e ->
+            val ref = watchlistRef(e, lineup)
+            val face = ref?.let { app.cardFaces.faceOfWork(it.server, e.workKey) }
+            PosterModel(e.workKey, ref, face?.poster ?: ref?.let { app.library.primaryImage(it) }, face?.title ?: e.title,
+                listOfNotNull(if (e.type == "Series") "剧集" else "电影", e.year?.toString()).joinToString(" · "),
+                focusKey = "watchrow:${e.workKey}", watchlist = e)
+        }
+
+    /** A server's own home: its libraries. */
+    val librariesRow: StateFlow<List<LibraryCardModel>> = serverHome.map { own ->
+        own?.libraries.orEmpty().map { lib -> LibraryCardModel(lib.key, lib, app.library.primaryImage(lib, maxHeight = 340), lib.item.name) }
+    }.distinctUntilChanged().flowOn(kotlinx.coroutines.Dispatchers.Default).stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    /** A server's own home: each library's newest titles. */
+    val libraryRows: StateFlow<List<LibraryRowModel>> = kotlinx.coroutines.flow.combine(serverHome, app.cardFaces.version) { own, _ ->
+        own?.libraries.orEmpty().mapNotNull { lib ->
+            val items = own?.latest?.get(lib.item.id).orEmpty()
+            if (items.isEmpty()) null else LibraryRowModel("liblatest:${lib.key}", "最新 · ${lib.item.name.orEmpty()}", items.map { ref ->
+                val face = app.cardFaces.face(ref)
+                PosterModel(ref.key, ref, face?.poster ?: app.library.primaryImage(ref), face?.title ?: titleOf(ref.item), typeYear(ref.item), focusKey = "liblatest:${lib.item.id}:${ref.key}")
+            })
+        }
+    }.distinctUntilChanged().flowOn(kotlinx.coroutines.Dispatchers.Default).stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    val layout: StateFlow<HomeLayout> = kotlinx.coroutines.flow.combine(watching, watchlistRow, librariesRow, libraryRows, latestRow) { w, wl, libs, libRows, latest ->
+        HomeLayout(w.isNotEmpty(), wl.isNotEmpty(), libs.isNotEmpty(), libRows.map { it.key }, latest.isNotEmpty())
+    }.distinctUntilChanged().stateIn(scope, SharingStarted.Eagerly, HomeLayout(watchlist = watchlistRow.value.isNotEmpty()))
+
+
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class HomeViewModel(private val app: ZmbyApp) : ViewModel() {
+    /**
+     * 在看 from 观看记录来源; 最新添加 from every enabled server (its media library
+     * switches decide which libraries).
+     */
+    private val servers = app.homeLocalRows.servers
+    val rows = app.homeLocalRows.rows
+    val watching = app.homeLocalRows.watching
+    val source = app.homeLocalRows.source
+    val serverHome = app.homeLocalRows.serverHome
+    val latestRow = app.homeLocalRows.latestRow
+    val watchlistRow = app.homeLocalRows.watchlistRow
+    val librariesRow = app.homeLocalRows.librariesRow
+    val libraryRows = app.homeLocalRows.libraryRows
+    val layout = app.homeLocalRows.layout
 
     private var refreshing: Job? = null
     private var serverRefresh: Job? = null
@@ -122,6 +204,7 @@ class HomeViewModel(private val app: ZmbyApp) : ViewModel() {
         refreshingServer = id
         serverRefresh = if (id.isEmpty()) null else viewModelScope.launch {
             try {
+                app.homeLocalRows.awaitCache()
                 app.home.refreshServer(id, force)
             } catch (e: CancellationException) {
                 throw e
@@ -130,11 +213,6 @@ class HomeViewModel(private val app: ZmbyApp) : ViewModel() {
             }
         }
     }
-
-    /** 在看 (ui-spec §2.18): the home row and the page; without 下一集 when the setting is off. */
-    val watching: StateFlow<List<WatchCard>> = kotlinx.coroutines.flow.combine(rows, app.settings.watchingIncludesNextUp.flow) { r, next ->
-        if (next) r.watching else r.watching.filter { it.state == WatchState.Resume }
-    }.flowOn(kotlinx.coroutines.Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     /** How many 在看 cards (the side bar's count). */
     val watchingCount: StateFlow<Int> = watching.map { it.size }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, 0)
@@ -188,11 +266,6 @@ class HomeViewModel(private val app: ZmbyApp) : ViewModel() {
         }
     }
 
-    /** 首页来源: "" for 全部, else a server id (a deleted or hidden server falls back to 全部). */
-    val source: StateFlow<String> = kotlinx.coroutines.flow.combine(app.settings.homeSource.flow, servers) { id, s ->
-        id.takeIf { it in s.latest }.orEmpty()
-    }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, "")
-
     /**
      * Shows or hides [id] on home and the 电影 / 剧集 pages (首页与影视来源). Choosing a hidden server
      * as the home source shows it again ([setSource]).
@@ -203,11 +276,6 @@ class HomeViewModel(private val app: ZmbyApp) : ViewModel() {
             if (shown) refresh()
         }
     }
-
-    /** The chosen server's own home; null for 全部. */
-    val serverHome: StateFlow<app.zmby.aggregate.ServerHome?> = source
-        .flatMapLatest { id -> if (id.isEmpty()) flowOf(null) else app.home.serverHome(id) }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     /** The servers the hero asks: every enabled one for 全部 (priority order), else the chosen one. */
     private val heroServers = kotlinx.coroutines.flow.combine(source, servers) { src, s ->
@@ -226,51 +294,6 @@ class HomeViewModel(private val app: ZmbyApp) : ViewModel() {
         HeroMerge.pick(ids, lists.first, lists.second, own?.recent ?: r.latest)
     }.flowOn(kotlinx.coroutines.Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    // ---- Per-row card models (performance plan RH ②③): each row subscribes to its own list.
-
-    private fun typeYear(item: BaseItemDto) = listOfNotNull(if (item.type == "Series") "剧集" else "电影", item.productionYear?.toString()).joinToString(" · ")
-
-    /** 最新添加 for the selected source, with 「n 个版本」 when several servers have the work. */
-    val latestRow: StateFlow<List<PosterModel>> = kotlinx.coroutines.flow.combine(rows, serverHome, app.settings.showLatestRow.flow, app.cardFaces.version) { r, own, show, _ ->
-        if (!show) emptyList() else (own?.recent?.take(24) ?: r.latest).map { ref ->
-            val count = if (own == null) r.latestCopies[ref.key] ?: 1 else 1
-            val face = app.cardFaces.face(ref)
-            PosterModel(ref.key, ref, face?.poster ?: app.library.primaryImage(ref), face?.title ?: titleOf(ref.item), typeYear(ref.item),
-                if (count > 1) "$count 个版本" else null, "latest:${ref.key}")
-        }
-    }.distinctUntilChanged().flowOn(kotlinx.coroutines.Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
-
-    /** 待看: the poster from the configured server order; OK picks a reachable copy at that moment. */
-    val watchlistRow: StateFlow<List<PosterModel>> = kotlinx.coroutines.flow.combine(app.watchlist.entries, app.registry.lineup, app.settings.showWatchlistRow.flow, app.cardFaces.version) { entries, lineup, show, _ ->
-        if (!show) emptyList() else entries.map { e ->
-            val ref = watchlistRef(e, lineup)
-            val face = ref?.let { app.cardFaces.faceOfWork(it.server, e.workKey) }
-            PosterModel(e.workKey, ref, face?.poster ?: ref?.let { app.library.primaryImage(it) }, face?.title ?: e.title,
-                listOfNotNull(if (e.type == "Series") "剧集" else "电影", e.year?.toString()).joinToString(" · "),
-                focusKey = "watchrow:${e.workKey}", watchlist = e)
-        }
-    }.distinctUntilChanged().flowOn(kotlinx.coroutines.Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
-
-    /** A server's own home: its libraries. */
-    val librariesRow: StateFlow<List<LibraryCardModel>> = serverHome.map { own ->
-        own?.libraries.orEmpty().map { lib -> LibraryCardModel(lib.key, lib, app.library.primaryImage(lib, maxHeight = 340), lib.item.name) }
-    }.distinctUntilChanged().flowOn(kotlinx.coroutines.Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
-
-    /** A server's own home: each library's newest titles. */
-    val libraryRows: StateFlow<List<LibraryRowModel>> = kotlinx.coroutines.flow.combine(serverHome, app.cardFaces.version) { own, _ ->
-        own?.libraries.orEmpty().mapNotNull { lib ->
-            val items = own?.latest?.get(lib.item.id).orEmpty()
-            if (items.isEmpty()) null else LibraryRowModel("liblatest:${lib.key}", "最新 · ${lib.item.name.orEmpty()}", items.map { ref ->
-                val face = app.cardFaces.face(ref)
-                PosterModel(ref.key, ref, face?.poster ?: app.library.primaryImage(ref), face?.title ?: titleOf(ref.item), typeYear(ref.item), focusKey = "liblatest:${lib.item.id}:${ref.key}")
-            })
-        }
-    }.distinctUntilChanged().flowOn(kotlinx.coroutines.Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
-
-    val layout: StateFlow<HomeLayout> = kotlinx.coroutines.flow.combine(watching, watchlistRow, librariesRow, libraryRows, latestRow) { w, wl, libs, libRows, latest ->
-        HomeLayout(w.isNotEmpty(), wl.isNotEmpty(), libs.isNotEmpty(), libRows.map { it.key }, latest.isNotEmpty())
-    }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, HomeLayout())
-
     // ---- 主推区 from a TMDB chart (RH ④): asked here, not in the feed's composition; one publish when complete.
 
     val chart: StateFlow<ChartState> = kotlinx.coroutines.flow.combine(
@@ -281,6 +304,7 @@ class HomeViewModel(private val app: ZmbyApp) : ViewModel() {
         .transformLatest { (use, chart, _) ->
             if (!use) { emit(ChartState()); return@transformLatest }
             try {
+                app.homeLocalRows.awaitCache()
                 val titles = app.catalog.chart(CatalogChart.of(chart)).take(8)
                 val stored = titles.map { (app.catalog.cached(it.ref) ?: it).cardRef() }
                 emit(ChartState(true, chart, stored))
@@ -330,7 +354,8 @@ class HomeViewModel(private val app: ZmbyApp) : ViewModel() {
             ZLog.d("Home", "refresh still running; not started again")
             return
         }
-        refreshing = viewModelScope.launch {
+        refreshing = viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
+            app.homeLocalRows.awaitCache()
             val s = servers.first()
             ZLog.d("Home", "refresh: watch ${s.watch.size}, latest ${s.latest.size} servers${if (force) ", forced" else ""}")
             launch {

@@ -1,19 +1,12 @@
 package app.zmby.ui.screens
 
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.platform.LocalContext
+import app.zmby.aggregate.WatchingMerge.latestPlayback
+import app.zmby.data.withSharedPlayback
 import app.zmby.data.newestProgress
 import app.zmby.data.withPlaybackProgress
 import app.zmby.emby.UserItemData
 import app.zmby.playback.SavedPlayback
 import app.zmby.playback.WatchThreshold
-import app.zmby.zmby
 
 /**
  * The versions on screen with each copy's merged progress (ui-spec §2.18 在看合并): per copy, the
@@ -25,22 +18,26 @@ internal class VersionProgress(val ordered: List<Version>, val default: Version?
     fun of(v: Version): Version = ordered.firstOrNull { it.key == v.key } ?: v
 }
 
-@Composable
-internal fun rememberVersionProgress(versions: VersionsState, tick: Int): VersionProgress {
-    val app = LocalContext.current.zmby
-    val local by app.recentProgress.collectAsStateWithLifecycle()
-    val percent by app.settings.watchedPercent.collectAsStateWithLifecycle()
-    val copies = remember(versions.ordered) { versions.ordered.map { it.ref }.distinctBy { it.key } }
-    val keys = remember(copies) { copies.map { it.key } }
-    // Kept while the copies change, so a version arriving does not drop the resume point for a frame.
-    var stored by remember { mutableStateOf<Map<String, UserItemData>>(emptyMap()) }
-    LaunchedEffect(keys) { app.store.progressFlow(copies).collect { stored = it } }
-    val memory = remember(keys, tick) { app.playbackMemory.latest(copies) }
-    return remember(versions.ordered, stored, local, memory, percent) {
-        val records = newestProgress(stored, local)
-        val ordered = versions.ordered.map { v -> v.copy(item = v.ref.withPlaybackProgress(records).item) }
-        VersionProgress(ordered, playbackDefault(ordered, memory, percent))
-    }
+internal fun sharedVersionProgress(
+    versions: VersionsState, stored: List<app.zmby.data.ServerItem>, local: Map<String, UserItemData>,
+    order: Map<String, Int>, memory: SavedPlayback?, percent: Int, seriesMemory: SavedPlayback? = null,
+): VersionProgress {
+    val cached = stored.groupBy { it.key }.mapNotNull { (key, refs) ->
+        refs.mapNotNull { it.item.userData }.maxWithOrNull(compareBy<UserItemData, Long?>(nullsFirst()) {
+            app.zmby.emby.embyTime(it.lastPlayedDate)
+        }.thenBy { it.played }.thenBy { it.playbackPositionTicks })?.let { key to it }
+    }.toMap()
+    val records = newestProgress(cached, local)
+    val own = versions.ordered.map { v -> v.copy(item = v.ref.withPlaybackProgress(records).item) }
+    val confirmed = versions.copies.mapTo(hashSetOf()) { it.key }
+    val possible = own.filterNot { it.ref.key in confirmed }.mapTo(hashSetOf()) { it.ref.key }
+    val candidates = own.filter { it.ref.key in confirmed }.map { it.ref } +
+        stored.filterNot { it.key in possible }.map { it.withPlaybackProgress(records) }
+    val progress = latestPlayback(candidates, order)
+    // Choose the preferred physical edition before projecting the work's position onto its copies.
+    val preferred = playbackDefault(own, memory, percent, seriesMemory)
+    val shared = own.map { v -> if (v.ref.key in confirmed) v.copy(item = v.item.withSharedPlayback(progress)) else v }
+    return VersionProgress(shared, shared.firstOrNull { it.key == preferred?.key })
 }
 
 /**

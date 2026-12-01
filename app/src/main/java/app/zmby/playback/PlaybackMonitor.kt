@@ -183,7 +183,8 @@ class PlaybackMonitor(
     }
 
     private suspend fun awaitStartup(): Boolean {
-        val deadline = now() + config.startupTimeoutMs
+        val startedAt = now()
+        val deadline = startedAt + config.startupTimeoutMs
         while (!finished && (config.bluRayMenu || now() < deadline)) {
             val status = player.status()
             if (status != null && acceptsStatus(status) && isFeatureDuration(status.durationMs)) {
@@ -207,7 +208,8 @@ class PlaybackMonitor(
                 reports.start(now(), position, recordSession = tracker != null)
                 return true
             }
-            delay(config.startupPollMs)
+            val wait = if (config.bluRayMenu && now() - startedAt >= 10_000) config.startupPollMs.coerceAtLeast(2_000) else config.startupPollMs
+            delay(wait)
         }
         ZLog.w(TAG, "player status API never showed a video within ${config.startupTimeoutMs}ms")
         return false

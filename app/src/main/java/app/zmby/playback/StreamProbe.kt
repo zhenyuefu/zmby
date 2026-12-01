@@ -12,6 +12,9 @@ data class ProbeResult(val status: Int, val location: String?, val maxAgeSeconds
     val honorsRange: Boolean get() = status == 206
 }
 
+/** A successful HTTP response may still have an opaque filename. */
+internal data class DiscInspection(val format: app.zmby.media.DiscFormat?, val recognized: Boolean = true)
+
 /** The outcome of probing a server's stream URL once. */
 data class StreamCheck(
     /** "" or "/emby": the path prefix under which Range requests work. */
@@ -32,13 +35,24 @@ class StreamProbe(http: OkHttpClient, private val userAgent: String) {
         .callTimeout(8, java.util.concurrent.TimeUnit.SECONDS).build()
 
     /** The final response URL never leaves the live call. Keep only the inferred format. */
-    suspend fun redirectDiscFormat(url: String, agent: String): app.zmby.media.DiscFormat? = withContext(Dispatchers.IO) {
+    internal suspend fun inspectDisc(url: String, agent: String): DiscInspection? {
         val request = Request.Builder().url(url).header("Range", "bytes=0-0").header("User-Agent", agent).build()
-        try {
-            discClient.newCall(request).execute().use { response ->
-                if (response.isSuccessful) app.zmby.media.discPathFormat(response.request.url.encodedPath) else null
-            }
-        } catch (_: java.io.IOException) { null }
+        return kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
+            val call = discClient.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) = continuation.resumeWith(Result.success(null))
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                    val result = response.use {
+                        if (!it.isSuccessful) return@use null
+                        val path = it.request.url.pathSegments.lastOrNull().orEmpty()
+                        val format = app.zmby.media.discPathFormat(it.request.url.encodedPath)
+                        DiscInspection(format, format != null || path.substringAfterLast('.', "").lowercase() in VIDEO_EXTENSIONS)
+                    }
+                    continuation.resumeWith(Result.success(result))
+                }
+            })
+        }
     }
 
     suspend fun probe(url: String, userAgent: String = this.userAgent): ProbeResult? = withContext(Dispatchers.IO) {
@@ -72,6 +86,7 @@ class StreamProbe(http: OkHttpClient, private val userAgent: String) {
     }
 
     companion object {
+        private val VIDEO_EXTENSIONS = setOf("mkv", "mp4", "avi", "mov", "ts", "m2ts", "webm", "wmv", "mpg", "mpeg")
         private const val TAG = "Probe"
 
         fun maxAge(cacheControl: String?): Long? =

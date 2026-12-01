@@ -10,6 +10,7 @@ import app.zmby.emby.UaMode
 import app.zmby.emby.UaSetting
 import app.zmby.zidoo.ZidooPlayer
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.mockwebserver.Dispatcher
@@ -24,6 +25,30 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 class DirectRelayFallbackTest {
     @get:Rule val temporary = TemporaryFolder()
+    @Test fun ordinaryStrmSharesInspectionAndPlaybackStillGetsFreshInfo() = runTest {
+        MockWebServer().use { server ->
+            server.start()
+            val http = OkHttpClient()
+            val session = ServerSession(server.url("/").toString(), "u", "token", id = "owner")
+            val caps = MemoryCapsStore()
+            caps.update(session.capsKey) { it.copy(rangePrefix = "", streamCheckedAt = System.currentTimeMillis()) }
+            val preparer = PlaybackPreparer(EmbyClient(http, ClientInfo(device = "test", deviceId = "d", version = "1")),
+                StreamProbe(http, "test"), caps)
+            val shown = app.zmby.emby.MediaSourceInfo(id = "v", path = "movie.strm")
+            fun info(path: String) = MockResponse().setBody("""{"MediaSources":[{"Id":"v","Path":"movie.strm","DirectStreamUrl":"$path"}]}""")
+            server.enqueue(info("/preview"))
+            server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/movie.mkv"))
+            server.enqueue(MockResponse().setResponseCode(206).setBody("x"))
+            kotlinx.coroutines.coroutineScope { repeat(2) { launch { preparer.inspectSelectedDisc(session, "film", shown) } } }
+            preparer.inspectSelectedDisc(session, "film", shown)
+            assertEquals(3, server.requestCount)
+            server.enqueue(info("/fresh?signature=second"))
+            val result = preparer.prepare(session, BaseItemDto(id = "film"), 0, "v")
+            assertEquals(server.url("/fresh?signature=second").toString(), result.launch.uri)
+            assertEquals(4, server.requestCount)
+        }
+    }
+
     @Test fun `disc alias keeps the original redirect URL and byte range`() = runTest {
         MockWebServer().use { server ->
             server.start()

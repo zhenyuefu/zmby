@@ -26,6 +26,11 @@ interface WorkDao {
     @Query("SELECT * FROM work_instance WHERE item_id IN (:items)")
     fun instancesFlow(items: List<String>): Flow<List<WorkInstance>>
 
+    @Query("""SELECT w.*, p.position_ticks AS reportTicks, p.played AS reportPlayed, p.played_at AS reportAt
+              FROM work_instance w LEFT JOIN progress_report p ON w.server_id = p.server_id AND w.item_id = p.item_id
+              WHERE (w.server_id IN (:servers) AND w.item_id IN (:items)) OR w.work_key IN (:works)""")
+    fun playbackCopies(servers: List<String>, items: List<String>, works: List<String>): Flow<List<ReportedItem>>
+
     @Query("SELECT * FROM work_instance WHERE work_key = :key")
     suspend fun instancesOfWork(key: String): List<WorkInstance>
 
@@ -96,6 +101,7 @@ interface ListDao {
 
     @Query("SELECT * FROM list_cache WHERE list_key = :key") suspend fun list(key: String): ListCache?
     @Query("SELECT * FROM list_cache WHERE list_key = :key") fun listFlow(key: String): Flow<ListCache?>
+    @Query("SELECT * FROM list_cache WHERE list_key IN (:keys)") suspend fun metadata(keys: List<String>): List<ListCache>
     @Query("SELECT * FROM list_cache WHERE list_key IN (:keys)") fun listsFlow(keys: List<String>): Flow<List<ListCache>>
 
     /** The list's items in order, joined with what is known about each. */

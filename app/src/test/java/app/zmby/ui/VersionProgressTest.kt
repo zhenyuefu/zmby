@@ -20,6 +20,25 @@ class VersionProgressTest {
     private fun server(id: String, order: Int) = ServerStatus(ServerConfig(id, id, listOf(ServerLine("l", "主线路", "http://$id")), "l", "u", "t"), order)
     private val runtime = msToTicks(120 * 60_000L)
 
+    @Test fun confirmedVersionsResumeAtNewestActivityOnTheirOwnServer() {
+        val old = version("a", "a1", minutes = 90, at = "2026-11-01T20:00:00Z")
+        val latest = version("b", "b1", minutes = 12, at = "2026-11-02T20:00:00Z")
+        val uncertain = version("c", "c1", minutes = 80, at = "2026-11-03T20:00:00Z")
+        val groups = listOf(old, latest, uncertain).map { v ->
+            app.zmby.ui.screens.VersionGroup(v.server, listOf(v), "", possible = v == uncertain)
+        }
+        val versions = app.zmby.ui.screens.VersionsState(groups, 0, old, ordered = groups.flatMap { it.versions })
+        val order = mapOf("a" to 0, "b" to 1, "c" to 2)
+        val result = app.zmby.ui.screens.sharedVersionProgress(versions, emptyList(), emptyMap(), order, null, 90)
+        assertEquals(latest.item.resumeMs, result.of(old).item.resumeMs)
+        assertEquals(old.ref.key, result.of(old).ref.key)
+        assertEquals(uncertain.item.resumeMs, result.of(uncertain).item.resumeMs)
+        val finished = version("b", "b1", played = true, at = "2026-11-04T20:00:00Z")
+        val after = app.zmby.ui.screens.sharedVersionProgress(versions, listOf(finished.ref), emptyMap(), order, null, 90)
+        assertEquals(0L, after.of(old).item.resumeMs)
+        assertEquals(true, after.of(old).item.userData?.played)
+    }
+
     private fun version(server: String, item: String, source: String = "$item-s", minutes: Long = 0, played: Boolean = false, at: String? = null) =
         Version(server(server, 0), BaseItemDto(id = item, name = "沙丘2", type = "Movie", runTimeTicks = runtime,
             userData = UserItemData(playbackPositionTicks = msToTicks(minutes * 60_000), played = played, lastPlayedDate = at)), MediaSourceInfo(source))

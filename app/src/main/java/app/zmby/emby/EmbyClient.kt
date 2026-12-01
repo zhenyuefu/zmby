@@ -136,6 +136,11 @@ class EmbyClient(
             query = mapOf("SortBy" to "DateCreated,SortName,CommunityRating")).items
             .filterNot { it.type == "Episode" }.take(limit)
 
+    private data class LatestKey(val server: ServerSession, val library: String, val collection: String?)
+    private val latestFilters = java.util.Collections.synchronizedMap(object : LinkedHashMap<LatestKey, Pair<Boolean, Long>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: Map.Entry<LatestKey, Pair<Boolean, Long>>) = size > 256
+    })
+
     suspend fun latest(s: ServerSession, parentId: String, limit: Int = 24, collectionType: String? = null): List<BaseItemDto> {
         val types = setOf("Movie", "Series", "Episode", "Video")
         suspend fun latestPage(filterTypes: Boolean): List<BaseItemDto> =
@@ -146,7 +151,10 @@ class EmbyClient(
                 addQueryParameter("Fields", LIST_FIELDS)
             }
         // Movie and TV folders already constrain the content. Some servers reject a mixed type filter here.
-        val filterTypes = collectionType != "movies" && collectionType != "tvshows"
+        val key = LatestKey(s, parentId, collectionType)
+        val now = System.nanoTime() / 1_000_000
+        val filterTypes = latestFilters.get(key)?.takeIf { now < it.second }?.first
+            ?: (collectionType != "movies" && collectionType != "tvshows")
         fun videos(page: List<BaseItemDto>, filteredByServer: Boolean) =
             (if (filteredByServer) page else page.filter { it.type in types }).take(limit)
         return try {
@@ -154,6 +162,7 @@ class EmbyClient(
         } catch (e: EmbyException) {
             if (e.code != 500) throw e
             val items = videos(latestPage(!filterTypes), !filterTypes)
+            latestFilters.put(key, !filterTypes to now + 24 * 60 * 60_000L)
             ZLog.i(TAG, "${s.serverName}: Latest fallback (library) returned ${items.size} items")
             items
         }
