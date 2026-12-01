@@ -481,7 +481,7 @@ class PlaybackActivity : ComponentActivity() {
             app.activePlayback = ActivePlayback(monitor, job, local, prepared, server, item, launchedAt, overlay)
             // Started while this screen is in front: a foreground service may not start later.
             overlay?.open()
-            message.value = "正在播放：${item.displayTitle}"
+            message.value = "正在播放：${item.displayTitle}" + if (prepared.relaysRequiredHeaders) "（按片源请求头本地转发）" else ""
             ZLog.i(
                 TAG,
                 "launch ${zidoo?.pkg ?: "generic player"} item=${item.id} start=${prepared.startPositionMs}ms " +
@@ -528,6 +528,7 @@ class PlaybackActivity : ComponentActivity() {
         ZLog.i(TAG, "player returned $result after ${elapsed}ms (video seen: ${active.monitor.started}, skips: ${active.monitor.skips})")
         val playedItem = current
         val failedStart = Failover.failedToStart(active.monitor.started, result)
+        val relayProblem = active.prepared.relayFailure()?.takeIf { result?.failed == true || (result?.endBy == null && !active.monitor.started) }
         val relayRetry = active.prepared.retryWithRelay
         val relayAction = relayReturnAction(relayRetry != null, active.monitor.started, result)
         if (playedItem != null && relayRetry != null && relayAction == RelayReturnAction.Retry) {
@@ -546,7 +547,7 @@ class PlaybackActivity : ComponentActivity() {
             fail("播放器已返回，未确认开始播放")
             return
         }
-        if (playedItem != null && failedStart && switchToNext(playedItem, "播放器没能打开这个版本")) {
+        if (playedItem != null && failedStart && switchToNext(playedItem, relayProblem ?: "播放器没能打开这个版本")) {
             app.appScope.launch { active.monitor.finish(result) }
             return
         }
@@ -578,6 +579,7 @@ class PlaybackActivity : ComponentActivity() {
         }
         lifecycleScope.launch {
             saved.join()
+            if (relayProblem != null) return@launch fail(relayProblem)
             if (item?.type != "Episode" || !completed.watched || !app.settings.offerNextEpisode.value) return@launch finish()
             if (overlayNext == null) withTimeoutOrNull(3_000L) { outcome.await() }
             val upNext = overlayNext ?: runCatching { app.library.nextEpisode(ServerItem(server, item), carriedVersion) }

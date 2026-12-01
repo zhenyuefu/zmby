@@ -105,6 +105,7 @@ fun TitleLogo(logoUrl: String?, title: String, maxWidth: Dp, maxHeight: Dp, modi
     }
     LaunchedEffect(request) {
         if (state != LogoState.Checking || logoUrl == null) return@LaunchedEffect
+        @OptIn(coil.annotation.ExperimentalCoilApi::class)
         val onDisk = withContext(Dispatchers.IO) {
             runCatching { loader.diskCache?.openSnapshot(logoUrl)?.use { true } ?: false }.getOrDefault(false)
         }

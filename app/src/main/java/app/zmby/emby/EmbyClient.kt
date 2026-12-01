@@ -58,6 +58,7 @@ data class ServerSession(
     val id: String = "",
     /** Which client this server is spoken to as. */
     val ua: UaSetting = UaSetting(),
+    val loginInfo: SystemInfoPublic? = null,
 ) {
     /** What per-server facts (caps) are stored under: the registry id, so changing lines keeps them. */
     val capsKey: String get() = id.ifEmpty { baseUrl }
@@ -117,6 +118,7 @@ class EmbyClient(
             serverId = result.serverId ?: info?.id,
             serverName = info?.serverName,
             ua = used,
+            loginInfo = info,
         )
     }
 
@@ -478,7 +480,7 @@ class EmbyClient(
      * Round-trip time of the unauthenticated info endpoint (null when unreachable) and the server
      * version it reports, from one request (a second only after a failure).
      */
-    suspend fun ping(baseUrl: String, ua: UaSetting = UaSetting(), serverId: String = ""): Pair<Long?, String?> {
+    suspend fun ping(baseUrl: String, ua: UaSetting = UaSetting(), serverId: String = "", onPublicInfo: (SystemInfoPublic) -> Unit = {}): Pair<Long?, String?> {
         var version: String? = null
         var setting = ua
         suspend fun once(): Long? = try {
@@ -486,7 +488,7 @@ class EmbyClient(
             val base = normalizeBaseUrl(baseUrl)
             val reply = call(base, null, setting, serverId) { id -> request(base, null, "System/Info/Public", id) {}.get().build() }
             if (setting.canFallBack) setting = setting.copy(detected = reply.mode)
-            version = json.decodeFromString<SystemInfoPublic>(reply.text).version
+            version = json.decodeFromString<SystemInfoPublic>(reply.text).also(onPublicInfo).version
             (System.nanoTime() - started) / 1_000_000
         } catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (_: Exception) { null }
@@ -594,7 +596,13 @@ class EmbyClient(
         noinline query: HttpUrl.Builder.() -> Unit = {},
     ): T {
         val text = call(base, s, s?.ua ?: UaSetting()) { id -> request(base, s, path, id, query).post(body.toRequestBody(JSON)).build() }.text
-        return withContext(Dispatchers.Default) { json.decodeFromString(text) }
+        return withContext(Dispatchers.Default) {
+            try { json.decodeFromString<T>(text) }
+            catch (e: kotlinx.serialization.SerializationException) {
+                if (path.endsWith("/PlaybackInfo")) throw EmbyException("服务器返回了无效的播放信息")
+                throw e
+            }
+        }
     }
 
     private suspend fun send(s: ServerSession, path: String, delete: Boolean): UserItemData {
@@ -671,14 +679,15 @@ class EmbyClient(
         try {
             call.await().use { response ->
                 val text = response.body?.string().orEmpty()
+                val diagnostic = if (request.url.pathSegments.lastOrNull() == "PlaybackInfo") "" else text.take(200)
                 if (!response.isSuccessful) {
-                    ZLog.w(TAG, "${request.method} ${request.url} -> ${response.code} ${took()}ms ${text.take(200)}")
-                    throw EmbyException("HTTP ${response.code} ${request.url.encodedPath}: ${text.take(200)}", response.code)
+                    ZLog.w(TAG, "${request.method} ${request.url} -> ${response.code} ${took()}ms $diagnostic")
+                    throw EmbyException("HTTP ${response.code} ${request.url.encodedPath}: $diagnostic", response.code)
                 }
                 // A 2xx page instead of JSON: a block page or a portal, not Emby.
                 val type = response.header("Content-Type").orEmpty()
                 if (type.contains("html", ignoreCase = true) || text.trimStart().startsWith("<") || (expectJson && text.isBlank())) {
-                    ZLog.w(TAG, "${request.method} ${request.url} -> ${response.code} not Emby ($type) ${text.take(120)}")
+                    ZLog.w(TAG, "${request.method} ${request.url} -> ${response.code} not Emby ($type) ${diagnostic.take(120)}")
                     throw NotEmbyException("not an Emby answer from ${request.url.encodedPath}")
                 }
                 ZLog.d(TAG, "${request.method} ${request.url} -> ${response.code} ${took()}ms ${text.length}B")

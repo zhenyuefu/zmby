@@ -185,6 +185,7 @@ class Library(
                 ua = s.ua,
             ),
         )
+        s.loginInfo?.let { caps.recordProduct(config.id, s.baseUrl, it) }
         runCatching { measure(config.id) }
         return config
     }
@@ -194,6 +195,7 @@ class Library(
 
     fun removeServer(id: String) {
         registry.remove(id)
+        if (caps.get(id).morePlayLines.isNotEmpty()) caps.update(id) { it.copy(morePlayLines = emptyMap()) }
         onRemoved?.invoke(id)
         ZLog.i(TAG, "removed server $id")
     }
@@ -236,13 +238,17 @@ class Library(
         val pings = targets.flatMap { s -> s.config.lines.map { line -> s to line } }
             .map { (s, line) ->
                 async {
-                    val (ms, version) = emby.ping(line.url, s.config.ua, s.id)
+                    val (ms, version) = emby.ping(line.url, s.config.ua, s.id) { info ->
+                        if (registry.get(s.id)?.config?.lines?.any { it.id == line.id && it.url == line.url } == true)
+                            caps.recordProduct(s.id, line.url, info)
+                    }
                     ServerRegistry.Ping(s.id, line.id, ms, version)
                 }
             }
         kotlinx.coroutines.withTimeoutOrNull(MEASURE_BATCH_MS) { pings.awaitAll() }
-        registry.recordLatencies(pings.filter { it.isCompleted }.map { it.getCompleted() })
-        pings.filterNot { it.isCompleted }.map { p -> async { registry.recordLatencies(listOf(p.await())) } }.awaitAll()
+        val (completed, pending) = pings.partition { it.isCompleted }
+        registry.recordLatencies(completed.awaitAll())
+        pending.map { p -> async { registry.recordLatencies(listOf(p.await())) } }.awaitAll()
         Unit
     }
 
@@ -685,7 +691,13 @@ class Library(
     }
 
 
-    fun itemJson(item: BaseItemDto): String = emby.json.encodeToString(BaseItemDto.serializer(), item)
+    fun itemJson(ref: ServerItem): String {
+        val item = ref.item
+        val safe = if (registry.session(ref.server)?.let(caps::isMorePlay) == true)
+            item.copy(path = app.zmby.media.displayPath(item.path), mediaSources = item.mediaSources.map { it.forDisplayCache() })
+        else item
+        return emby.json.encodeToString(BaseItemDto.serializer(), safe)
+    }
 
     // ---- pinyin search (aggregation spec): candidates from local titles and pinyin-capable servers only
 

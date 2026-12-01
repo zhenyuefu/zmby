@@ -49,9 +49,9 @@ object StreamUrls {
      * it is what the server itself would hand a client, and 302 cloud-drive setups rewrite it.
      * The player cannot send headers, so the token is added as `api_key` when missing.
      */
-    fun direct(baseUrl: String, source: MediaSourceInfo, token: String): String? {
+    fun direct(baseUrl: String, source: MediaSourceInfo, token: String, morePlay: Boolean = false): String? {
         val raw = source.directStreamUrl?.takeIf { it.isNotBlank() } ?: return null
-        return mediaUrl(baseUrl, raw, token)
+        return if (morePlay && source.addApiKey == false) resolve(baseUrl, raw)?.toString() else mediaUrl(baseUrl, raw, token)
     }
 
     /** "/emby" when the URL's path is under the /emby prefix, else "". */

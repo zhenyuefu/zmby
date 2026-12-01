@@ -47,6 +47,8 @@ class StreamRelay(
         .retryOnConnectionFailure(true)
         .build()
 
+    private val morePlayFetcher = MorePlayStream.client(fetcher)
+
     private val server = MiniHttpServer("relay", bind, listOf(0), accept = { it.isLoopbackAddress }, readTimeoutMs = 30_000) { serve(it) }
     private val sessions = object : LinkedHashMap<String, RelaySession>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, RelaySession>): Boolean {
@@ -63,10 +65,16 @@ class StreamRelay(
      * Registers [upstream] (an Emby stream URL) and returns the local URL to give the player; Emby and
      * the link it redirects to are asked with [agent].
      */
-    fun register(upstream: String, fileName: String?, agent: String = userAgent): String {
+    fun register(upstream: String, fileName: String?, agent: String = userAgent): String =
+        register(RelaySession(upstream, agent), fileName)
+
+    internal fun register(stream: MorePlayStream, fileName: String?, onFailure: (String) -> Unit = {}, refresh: (suspend () -> MorePlayStream?)?): String =
+        register(RelaySession(stream.url.toString(), userAgent, stream, refresh, onFailure), fileName)
+
+    private fun register(session: RelaySession, fileName: String?): String {
         val port = server.start()
         val id = ByteArray(8).also(random::nextBytes).joinToString("") { "%02x".format(it) }
-        synchronized(sessions) { sessions[id] = RelaySession(upstream, agent) }
+        synchronized(sessions) { sessions[id] = session }
         val name = fileName?.replace(Regex("[^\\w.\\-]"), "_")?.takeIf { it.isNotBlank() } ?: "stream"
         ZLog.i(TAG, "relay $id on port $port")
         return "http://127.0.0.1:$port/r/$id/$name"
@@ -83,10 +91,29 @@ class StreamRelay(
         server.stop()
     }
 
-    private class Target(val url: String, val redirected: Boolean, val expiresAt: Long?, val agent: String)
+    private class Target(val url: String, val redirected: Boolean, val expiresAt: Long?, val agent: String, val media: MorePlayStream? = null)
 
     /** One played stream: the Emby URL and the signed link it currently resolves to. */
-    private inner class RelaySession(val upstream: String, val agent: String) {
+    private inner class RelaySession(val upstream: String, val agent: String, media: MorePlayStream? = null,
+        private val refresh: (suspend () -> MorePlayStream?)? = null,
+        val onMediaFailure: (String) -> Unit = {}) {
+        private val lifetime = kotlinx.coroutines.Job()
+        private var refreshed = false
+        private var entity: Entity? = null
+        private var deliveredFrom: Target? = null
+
+        @Synchronized
+        fun accept(target: Target, response: Response): Boolean {
+            if (target.media == null) return true
+            if (this.target !== target || closed) return false
+            val previous = deliveredFrom
+            val stamp = Entity.from(response)
+            if (previous != null && previous !== target && (stamp == null || entity != stamp)) return false
+            deliveredFrom = target
+            if (stamp != null || previous == null) entity = stamp
+            return true
+        }
+
         private val activeCalls = java.util.concurrent.ConcurrentHashMap.newKeySet<Call>()
         @Volatile private var closed = false
         fun track(call: Call) {
@@ -96,10 +123,11 @@ class StreamRelay(
         fun untrack(call: Call) { activeCalls.remove(call) }
         fun close() {
             closed = true
+            lifetime.cancel()
             activeCalls.forEach { it.cancel() }
             activeCalls.clear()
         }
-        private var target: Target? = null
+        private var target: Target? = media?.let { Target(upstream, false, null, agent, it) }
 
         @Synchronized
         fun current(): Target {
@@ -113,6 +141,15 @@ class StreamRelay(
         fun replace(failed: Target, why: String): Target {
             val t = target
             if (t != null && t !== failed) return t
+            if (failed.media != null) {
+                if (closed) throw IOException("播放已结束")
+                if (refresh == null) return Target(upstream, false, null, agent, failed.media).also { target = it }
+                if (refreshed) throw IOException("片源地址已失效")
+                refreshed = true
+                val updated = kotlinx.coroutines.runBlocking(lifetime) { refresh.invoke() }
+                if (updated == null || updated.sameRequest(failed.media) || closed) throw IOException("片源地址未更新")
+                return Target(updated.url.toString(), false, null, agent, updated).also { target = it }
+            }
             return resolve(why)
         }
 
@@ -144,6 +181,17 @@ class StreamRelay(
         }
     }
 
+    private data class Entity(val etag: String, val size: Long) {
+        companion object {
+            fun from(response: Response): Entity? {
+                val etag = response.header("ETag")?.takeIf { it.length >= 2 && it.first() == '"' && it.last() == '"' } ?: return null
+                val length = if (response.code == 206) response.header("Content-Range")?.substringAfterLast('/')
+                    else response.header("Content-Length")
+                return length?.toLongOrNull()?.let { Entity(etag, it) }
+            }
+        }
+    }
+
     private fun serve(ex: HttpExchange) {
         val req = ex.request
         val id = req.path.removePrefix("/r/").substringBefore('/')
@@ -161,19 +209,34 @@ class StreamRelay(
                 ZLog.w(TAG, "cannot resolve stream: ${e.javaClass.simpleName}")
                 return ex.sendText(502, "cannot resolve stream\n")
             }
-            var response = open(session, opened, target, range?.let { "bytes=${it.first}-${it.second ?: ""}" })
+            val rangeHeader = if (target.media != null) req.header("range") else range?.let { "bytes=${it.first}-${it.second ?: ""}" }
+            val method = if (target.media != null) req.method else "GET"
+            var response = open(session, opened, target, rangeHeader, method)
+            fun reportDenied(response: Response?) {
+                if (response == null || (response.code != 401 && response.code != 403)) return
+                val media = target.media ?: return
+                val reason = if (MorePlayStream.sameOrigin(media.url, response.request.url))
+                    "媒体站点拒绝当前片源的取流请求，请重新获取线路或使用服务端转发"
+                else "跳转后的媒体站点拒绝取流，请使用服务端转发或直接面向该站点的播放线路"
+                session.onMediaFailure(reason)
+            }
             if (response == null || response.code in RETRYABLE) {
                 response?.close()
                 target = runCatching { session.replace(target, "link answered ${response?.code ?: "nothing"}") }.getOrNull()
-                    ?: return ex.sendText(502, "cannot resolve stream\n")
-                response = open(session, opened, target, range?.let { "bytes=${it.first}-${it.second ?: ""}" })
+                    ?: run { reportDenied(response); return ex.sendText(502, "cannot resolve stream\n") }
+                response = open(session, opened, target, rangeHeader, method)
                     ?: return ex.sendText(502, "upstream unreachable\n")
             }
             response.use { r ->
                 if (r.code !in 200..299) {
+                    reportDenied(r)
                     ZLog.w(TAG, "upstream answered ${r.code} for ${req.header("range")}")
                     ex.sendHead(r.code, listOf("Content-Length" to "0"))
                     return
+                }
+                if (req.method != "HEAD" && !session.accept(target, r)) {
+                    session.onMediaFailure("更新后的片源无法确认是同一文件，请重新选择版本")
+                    return ex.sendText(502, "media identity changed\n")
                 }
                 val headers = PASS_THROUGH.mapNotNull { h -> r.header(h)?.let { h to it } }
                 ex.sendHead(r.code, headers)
@@ -184,18 +247,24 @@ class StreamRelay(
                 var resumes = 0
                 while (expected != null && sent < expected && resumes < MAX_RESUMES) {
                     resumes++
-                    val from = (range?.first ?: 0) + sent
+                    val initialOffset = r.header("Content-Range")?.substringAfter("bytes ")?.substringBefore('-')?.toLongOrNull()
+                    val from = (initialOffset ?: range?.first ?: 0) + sent
                     val to = range?.second ?: contentRangeEnd(r.header("Content-Range"))
                     ZLog.w(TAG, "upstream body ended at $sent of $expected bytes; resuming at $from (try $resumes)")
                     if (now() >= (target.expiresAt ?: Long.MAX_VALUE)) target = session.current()
                     var next = open(session, opened, target, "bytes=$from-${to ?: ""}")
                     if (next == null || next.code in RETRYABLE) {
                         next?.close()
-                        target = runCatching { session.replace(target, "resume answered ${next?.code ?: "nothing"}") }.getOrNull() ?: break
+                        target = runCatching { session.replace(target, "resume answered ${next?.code ?: "nothing"}") }.getOrNull() ?: run { reportDenied(next); null } ?: break
                         next = open(session, opened, target, "bytes=$from-${to ?: ""}") ?: break
                     }
                     next.use { n ->
-                        if (n.code != 206) return@use
+                        reportDenied(n)
+                        if (n.code != 206) throw IOException("unexpected continuation")
+                        if (target.media != null && (!session.accept(target, n) || n.header("Content-Range")?.startsWith("bytes $from-") != true)) {
+                            session.onMediaFailure("无法确认片源或续传位置，请重新选择版本")
+                            throw IOException("unexpected continuation")
+                        }
                         sent += copy(n, ex)
                     }
                 }
@@ -207,11 +276,11 @@ class StreamRelay(
     }
 
     /** Null when the link cannot be reached at all. */
-    private fun open(session: RelaySession, opened: MutableList<Call>, target: Target, range: String?): Response? {
-        val request = Request.Builder().url(target.url).header("User-Agent", target.agent)
+    private fun open(session: RelaySession, opened: MutableList<Call>, target: Target, range: String?, method: String = "GET"): Response? {
+        val request = target.media?.request(range, method) ?: Request.Builder().url(target.url).header("User-Agent", target.agent)
             .apply { if (range != null) header("Range", range) }
             .get().build()
-        val call = fetcher.newCall(request)
+        val call = (if (target.media == null) fetcher else morePlayFetcher).newCall(request)
         session.track(call)
         opened.add(call)
         return try {

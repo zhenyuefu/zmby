@@ -14,6 +14,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.atomic.AtomicInteger
 
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class FanOutTest {
     @Test fun `memory peek uses the same server scope expiry and invalidation as shared lookups`() = runBlocking {
         var now = 0L

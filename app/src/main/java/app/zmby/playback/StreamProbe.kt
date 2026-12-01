@@ -1,9 +1,12 @@
 package app.zmby.playback
 
+import app.zmby.media.DiscFormat
+import app.zmby.media.discPathFormat
 import app.zmby.log.ZLog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 
 /** What one `Range: bytes=0-0` request to a stream URL answered (redirects not followed). */
@@ -13,7 +16,7 @@ data class ProbeResult(val status: Int, val location: String?, val maxAgeSeconds
 }
 
 /** A successful HTTP response may still have an opaque filename. */
-internal data class DiscInspection(val format: app.zmby.media.DiscFormat?, val recognized: Boolean = true)
+internal data class DiscInspection(val format: DiscFormat?, val recognized: Boolean = true, val textPointer: Boolean = false)
 
 /** The outcome of probing a server's stream URL once. */
 data class StreamCheck(
@@ -34,6 +37,96 @@ class StreamProbe(http: OkHttpClient, private val userAgent: String) {
     private val discClient = http.newBuilder().followRedirects(true).followSslRedirects(true).cache(null)
         .callTimeout(8, java.util.concurrent.TimeUnit.SECONDS).build()
 
+    private val morePlayClient = MorePlayStream.client(discClient)
+    private class Hint(val answer: DiscInspection, val inspectBody: Boolean, val pointer: MorePlayStream?)
+
+    // Only the format and the presence of a pointer enter the version cache.
+    internal suspend fun inspectMorePlay(stream: MorePlayStream, onPointer: (MorePlayStream) -> Unit = {}): DiscInspection? =
+        kotlinx.coroutines.withTimeoutOrNull(8_000) {
+            val hint = firstRange(stream, allowPointer = true) ?: return@withTimeoutOrNull null
+            val target = hint.pointer ?: return@withTimeoutOrNull inspectWindow(stream, hint)
+            onPointer(target)
+            val format = discPathFormat(target.url.encodedPath)?.let { DiscInspection(it) }
+                ?: firstRange(target, allowPointer = false)?.let { inspectWindow(target, it) }
+            (format ?: DiscInspection(null, recognized = false)).copy(textPointer = true)
+        }
+
+    internal suspend fun resolvePointer(stream: MorePlayStream): MorePlayStream? =
+        kotlinx.coroutines.withTimeoutOrNull(8_000) { firstRange(stream, allowPointer = true)?.pointer }
+
+    private suspend fun firstRange(stream: MorePlayStream, allowPointer: Boolean): Hint? =
+        readRange(stream, if (allowPointer) "bytes=0-4095" else "bytes=0-0") { r ->
+            if (!r.isSuccessful) return@readRange null
+            val path = r.request.url
+            val format = discPathFormat(path.encodedPath) ?: DiscDescriptors.disposition(r.header("Content-Disposition"))
+            val extension = path.pathSegments.last().substringAfterLast('.', "").lowercase()
+            val opaque = extension !in VIDEO_EXTENSIONS || GATEWAY.containsMatchIn(path.encodedPath)
+            val pointer = if (allowPointer) textPointer(stream, r) else null
+            Hint(DiscInspection(format, format != null || !opaque), format == null && opaque, pointer)
+        }
+
+    /** Accept only a complete, bounded UTF-8 document containing one absolute HTTP(S) URL. */
+    private fun textPointer(stream: MorePlayStream, response: okhttp3.Response): MorePlayStream? {
+        if (!response.header("Content-Encoding").let { it == null || it.equals("identity", true) }) return null
+        val body = response.body ?: return null
+        val length = body.contentLength()
+        if (length == 0L || length > 4096) return null
+        val expected = when (response.code) {
+            200 -> length
+            206 -> {
+                val match = POINTER_RANGE.matchEntire(response.header("Content-Range").orEmpty()) ?: return null
+                val total = match.groupValues[2].toLongOrNull()?.takeIf { it in 1..4096 } ?: return null
+                if (match.groupValues[1].toLongOrNull() != total - 1 || (length >= 0 && total != length)) return null
+                total
+            }
+            else -> return null
+        }
+        val source = body.source()
+        if (source.request(4097)) return null
+        val bytes = source.readByteArray()
+        if (expected >= 0 && bytes.size.toLong() != expected) return null
+        val text = try { bytes.decodeToString(throwOnInvalidSequence = true) }
+            catch (_: java.nio.charset.CharacterCodingException) { return null }
+        val line = text.removePrefix("\uFEFF").trim(' ', '\t', '\r', '\n')
+        if (line.any { it.isWhitespace() || it.isISOControl() || it == '\\' }) return null
+        if (!line.startsWith("https://", true) && !line.startsWith("http://", true)) return null
+        val url = line.toHttpUrlOrNull() ?: return null
+        if (url.username.isNotEmpty() || url.password.isNotEmpty() || url == response.request.url || url == stream.url) return null
+        return stream.pointerTarget(response.request, url)
+    }
+
+    private suspend fun inspectWindow(stream: MorePlayStream, hint: Hint): DiscInspection? {
+        if (!hint.inspectBody) return hint.answer
+        return readRange(stream, "bytes=${DiscDescriptors.start}-${DiscDescriptors.end}") { r ->
+            val encoding = r.header("Content-Encoding")
+            if (r.code != 206 || (encoding != null && !encoding.equals("identity", true)))
+                return@readRange null
+            val match = WINDOW_RANGE.matchEntire(r.header("Content-Range").orEmpty()) ?: return@readRange null
+            val end = match.groupValues[1].toLongOrNull() ?: return@readRange null
+            val total = match.groupValues[2].toLongOrNull() ?: return@readRange null
+            if (end !in DiscDescriptors.start.toLong()..DiscDescriptors.end.toLong() || total <= end || end != minOf(total - 1, DiscDescriptors.end.toLong())) return@readRange null
+            val length = end - DiscDescriptors.start + 1
+            val body = r.body ?: return@readRange null
+            if (body.contentLength() >= 0 && body.contentLength() != length) return@readRange null
+            val bytes = body.source().readByteArray(length)
+            if (DiscDescriptors.matches(bytes)) DiscInspection(DiscFormat.Iso)
+            else DiscInspection(null, recognized = false)
+        }
+    }
+
+    private suspend fun <T> readRange(stream: MorePlayStream, range: String, read: (okhttp3.Response) -> T?): T? =
+        kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
+            val call = morePlayClient.newCall(stream.request(range))
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) = continuation.resumeWith(Result.success(null))
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                    val result = try { response.use(read) } catch (_: java.io.IOException) { null }
+                    continuation.resumeWith(Result.success(result))
+                }
+            })
+        }
+
     /** The final response URL never leaves the live call. Keep only the inferred format. */
     internal suspend fun inspectDisc(url: String, agent: String): DiscInspection? {
         val request = Request.Builder().url(url).header("Range", "bytes=0-0").header("User-Agent", agent).build()
@@ -46,7 +139,7 @@ class StreamProbe(http: OkHttpClient, private val userAgent: String) {
                     val result = response.use {
                         if (!it.isSuccessful) return@use null
                         val path = it.request.url.pathSegments.lastOrNull().orEmpty()
-                        val format = app.zmby.media.discPathFormat(it.request.url.encodedPath)
+                        val format = discPathFormat(it.request.url.encodedPath)
                         DiscInspection(format, format != null || path.substringAfterLast('.', "").lowercase() in VIDEO_EXTENSIONS)
                     }
                     continuation.resumeWith(Result.success(result))
@@ -86,7 +179,11 @@ class StreamProbe(http: OkHttpClient, private val userAgent: String) {
     }
 
     companion object {
-        private val VIDEO_EXTENSIONS = setOf("mkv", "mp4", "avi", "mov", "ts", "m2ts", "webm", "wmv", "mpg", "mpeg")
+        private val POINTER_RANGE = Regex("""bytes 0-([0-9]+)/([0-9]+)""", RegexOption.IGNORE_CASE)
+        private val WINDOW_RANGE = Regex("""bytes 32768-([0-9]+)/([0-9]+)""", RegexOption.IGNORE_CASE)
+        private val GATEWAY = Regex("""/videos/[^/]+/stream(?:\.mp4)?/?$""", RegexOption.IGNORE_CASE)
+        internal fun isGateway(path: String) = GATEWAY.containsMatchIn(path.substringBefore('?').substringBefore('#'))
+        internal val VIDEO_EXTENSIONS = setOf("mkv", "mp4", "avi", "mov", "ts", "m2ts", "webm", "wmv", "mpg", "mpeg")
         private const val TAG = "Probe"
 
         fun maxAge(cacheControl: String?): Long? =

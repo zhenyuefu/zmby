@@ -2,6 +2,9 @@ package app.zmby.data
 
 import androidx.core.content.edit
 import android.content.Context
+import app.zmby.emby.EmbyClient
+import app.zmby.emby.ServerSession
+import app.zmby.emby.SystemInfoPublic
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.util.concurrent.ConcurrentHashMap
@@ -28,6 +31,8 @@ data class ServerCaps(
     val pinyinOverride: Override = Override.Auto,
     /** Server version at the last pinyin probe; a new version is probed again. */
     val version: String? = null,
+    /** Verified line URLs and their advertised instance IDs, scoped by the registry key. */
+    val morePlayLines: Map<String, String> = emptyMap(),
 ) {
     fun streamStale(now: Long) = rangePrefix == null || now - streamCheckedAt > RECHECK_MS
 
@@ -43,6 +48,22 @@ data class ServerCaps(
     }
 }
 
+internal fun ServerCapsStore.recordProduct(key: String, base: String, info: SystemInfoPublic) {
+    val line = EmbyClient.normalizeBaseUrl(base)
+    val instance = info.id.orEmpty().takeIf { info.productName?.trim().equals("MorePlay Emby Compatible", true) }
+    if (get(key).morePlayLines[line] == instance) return
+    update(key) { caps ->
+        caps.copy(morePlayLines = if (instance == null) caps.morePlayLines - line else caps.morePlayLines + (line to instance))
+    }
+}
+
+internal fun ServerCapsStore.isMorePlay(session: ServerSession): Boolean {
+    val lines = get(session.capsKey).morePlayLines
+    if (lines.isEmpty()) return false
+    val instance = lines[EmbyClient.normalizeBaseUrl(session.baseUrl)] ?: return false
+    return session.serverId.isNullOrBlank() || instance == session.serverId
+}
+
 interface ServerCapsStore {
     fun get(server: String): ServerCaps
     fun update(server: String, change: (ServerCaps) -> ServerCaps): ServerCaps
@@ -51,6 +72,7 @@ interface ServerCapsStore {
 class MemoryCapsStore : ServerCapsStore {
     private val map = ConcurrentHashMap<String, ServerCaps>()
     override fun get(server: String) = map[server] ?: ServerCaps()
+    @Synchronized
     override fun update(server: String, change: (ServerCaps) -> ServerCaps) = change(get(server)).also { map[server] = it }
 }
 

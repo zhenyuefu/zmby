@@ -35,6 +35,7 @@ data class SystemInfoPublic(
     @SerialName("Id") val id: String? = null,
     @SerialName("ServerName") val serverName: String? = null,
     @SerialName("Version") val version: String? = null,
+    @SerialName("ProductName") val productName: String? = null,
 )
 
 /** `/Items/Filters` (QueryFiltersLegacy): what a library's items use. */
@@ -203,6 +204,8 @@ data class MediaSourceInfo(
     /** This version's own chapters, markers included, when the server lists them per source. */
     @SerialName("Chapters") val chapters: List<ChapterInfo> = emptyList(),
     @SerialName("IsoType") val isoType: String? = null,
+    @SerialName("RequiredHttpHeaders") val requiredHttpHeaders: PlaybackHeaders? = null,
+    @SerialName("AddApiKeyToDirectStreamUrl") val addApiKey: Boolean? = null,
 ) {
     /** A search-in-progress response from a compatible server, until its detail lookup completes. */
     val loadingResource: Boolean get() = listOfNotNull(name, fileName).any {

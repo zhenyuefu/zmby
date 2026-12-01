@@ -1,7 +1,7 @@
 package app.zmby.ui
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.currentCompositeKeyHash
+import androidx.compose.runtime.currentCompositeKeyHashCode
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -68,7 +68,7 @@ fun <T> rememberRetained(name: String, vararg keys: Any?, init: () -> T): T {
     val entry = LocalNavEntry.current
     // The composite key hash tells apart the same composable at different places (rows, tabs), but it
     // is equal for sibling calls in one function, hence the explicit [name].
-    val hash = currentCompositeKeyHash
+    val hash = currentCompositeKeyHashCode
     return remember(*keys) {
         if (entry == null) {
             init()

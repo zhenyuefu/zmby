@@ -1,6 +1,7 @@
 package app.zmby.playback
 
 import app.zmby.media.DiscFormat
+import app.zmby.media.forDisplayCache
 import app.zmby.media.discFormat
 import app.zmby.media.needsDiscProbe
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,6 +16,7 @@ import app.zmby.emby.ServerSession
 import app.zmby.emby.msToTicks
 import app.zmby.emby.ticksToMs
 import app.zmby.log.ZLog
+import app.zmby.data.isMorePlay
 import app.zmby.data.Override
 import app.zmby.data.ServerCapsStore
 import app.zmby.data.ServerCaps
@@ -101,6 +103,8 @@ data class PreparedPlayback(
     /** Actual release selected by PlaybackInfo, carried to the next episode only. */
     val version: MediaSourceInfo? = null,
     val disc: DiscFormat? = null,
+    val relaysRequiredHeaders: Boolean = false,
+    val relayFailure: () -> String? = { null },
 )
 
 /** The user's track picks in Emby stream indexes; null = the server's default for this user. */
@@ -131,7 +135,7 @@ class PlaybackPreparer(
     private val knownDiscs = MutableStateFlow<Map<String, DiscFormat>>(emptyMap())
     val discFormats = knownDiscs.asStateFlow()
 
-    private data class DiscKey(val session: ServerSession, val item: String, val source: String)
+    private data class DiscKey(val session: ServerSession, val item: String, val source: String, val morePlay: Boolean)
     private val inspections = app.zmby.net.RequestCache<DiscKey, DiscInspection?>(256, { answer ->
         when {
             answer == null -> 0L
@@ -140,10 +144,11 @@ class PlaybackPreparer(
         }
     })
 
-    private suspend fun inspect(session: ServerSession, item: String, source: String, load: suspend () -> DiscInspection?): DiscFormat? {
-        val answer = inspections.get(DiscKey(session, item, source), load)
-        if (answer?.recognized == true && session.id.isNotBlank()) rememberDisc("${session.id}:$item:$source", answer.format)
-        return answer?.format
+    private suspend fun inspect(session: ServerSession, item: String, source: String, load: suspend () -> DiscInspection?): DiscInspection? {
+        val morePlay = caps.isMorePlay(session)
+        val answer = inspections.get(DiscKey(session, item, source, morePlay), load)
+        if ((morePlay || answer?.recognized == true) && session.id.isNotBlank()) rememberDisc("${session.id}:$item:$source", answer?.format)
+        return answer
     }
 
     private fun rememberDisc(key: String, format: DiscFormat?) {
@@ -157,19 +162,56 @@ class PlaybackPreparer(
 
     suspend fun inspectSelectedDisc(session: ServerSession, itemId: String, shown: MediaSourceInfo) {
         discFormat(shown)?.let { format ->
-            inspections.invalidate(DiscKey(session, itemId, shown.id))
+            inspections.invalidate(DiscKey(session, itemId, shown.id, caps.isMorePlay(session)))
             inspect(session, itemId, shown.id) { DiscInspection(format) }
             return
         }
-        if (!shown.needsDiscProbe()) return
+        if (!shouldInspect(shown, null, caps.isMorePlay(session))) {
+            if (caps.isMorePlay(session)) rememberDisc("${session.id}:$itemId:${shown.id}", null)
+            return
+        }
         inspect(session, itemId, shown.id) {
             val info = client.playbackInfo(session, itemId, 0, shown.id, isPlayback = false)
             val source = info.mediaSources.firstOrNull { it.id == shown.id && !it.loadingResource } ?: return@inspect null
             discFormat(source)?.let { return@inspect DiscInspection(it) }
-            val url = StreamUrls.direct(session.baseUrl, source, session.accessToken) ?: client.streamUrl(session, itemId, source, info.playSessionId)
-            probe.inspectDisc(checkedUrl(session, url), client.identity(session).userAgent)
+            if (!shouldInspect(source, shown, caps.isMorePlay(session))) return@inspect DiscInspection(null)
+            val endpoint = endpoint(session, itemId, source, info.playSessionId)
+            inspectEndpoint(session, endpoint)
         }
     }
+
+    private fun shouldInspect(source: MediaSourceInfo, shown: MediaSourceInfo?, morePlay: Boolean): Boolean {
+        val candidate = source.needsDiscProbe() || shown?.needsDiscProbe() == true
+        if (!morePlay) return candidate
+        val hints = listOfNotNull(source, shown)
+        if (hints.any { it.container.equals("strm", true) || it.path?.substringBefore('?')?.endsWith(".strm", true) == true }) return true
+        val gateway = hints.any { hint -> listOfNotNull(hint.path, hint.directStreamUrl).any(StreamProbe::isGateway) }
+        if (!candidate && !gateway) return false
+        return hints.none { hint ->
+            val container = hint.container?.lowercase()
+            (container in StreamProbe.VIDEO_EXTENSIONS && !(gateway && container == "mp4")) ||
+                listOfNotNull(hint.path, hint.name).any { value ->
+                    val name = value.substringBefore('?').substringAfterLast('/').substringAfterLast('\\').lowercase()
+                    name != "stream.mp4" && name.substringAfterLast('.', "") in StreamProbe.VIDEO_EXTENSIONS
+                }
+        }
+    }
+
+    private class Endpoint(val url: String, val media: MorePlayStream?, val direct: Boolean)
+
+    private suspend fun endpoint(session: ServerSession, item: String, source: MediaSourceInfo, playSession: String?): Endpoint {
+        val morePlay = caps.isMorePlay(session)
+        val direct = StreamUrls.direct(session.baseUrl, source, session.accessToken, morePlay)
+        val raw = direct ?: client.streamUrl(session, item, source, playSession)
+        val agent = client.identity(session).userAgent
+        val media = if (morePlay) MorePlayStream.create(raw, session.baseUrl, source.requiredHttpHeaders, agent) else null
+        if (media != null && (media.requiresHeaders || (direct != null && source.addApiKey == false))) return Endpoint(raw, media, direct != null)
+        val url = checkedUrl(session, raw)
+        return Endpoint(url, if (url != raw && morePlay) MorePlayStream.create(url, session.baseUrl, source.requiredHttpHeaders, agent) else media, direct != null)
+    }
+
+    private suspend fun inspectEndpoint(session: ServerSession, endpoint: Endpoint, onPointer: (MorePlayStream) -> Unit = {}): DiscInspection? =
+        if (endpoint.media != null) probe.inspectMorePlay(endpoint.media, onPointer) else probe.inspectDisc(endpoint.url, client.identity(session).userAgent)
 
     suspend fun prepare(
         session: ServerSession,
@@ -204,24 +246,58 @@ class PlaybackPreparer(
         catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (e: Exception) { ZLog.w(TAG, "cached playback artwork unavailable", e); PlaybackImages() }
         val tracks = TrackPreference.choose(source, picked, audioLanguage, subtitleLanguage, item.originalLanguage ?: images.originalLanguage, preferStyledSubtitles)
-        val direct = StreamUrls.direct(session.baseUrl, source, session.accessToken)
-        val directUrl = checkedUrl(session, direct ?: client.streamUrl(session, item.id, source, info.playSessionId))
+        val endpoint = endpoint(session, item.id, source, info.playSessionId)
         val shown = item.mediaSources.firstOrNull { it.id == source.id }
-        val disc = discFormat(source) ?: shown?.let(::discFormat) ?: if (source.needsDiscProbe() || shown?.needsDiscProbe() == true) {
-            inspect(session, item.id, source.id) { probe.inspectDisc(directUrl, client.identity(session).userAgent) }
+        val declared = discFormat(source) ?: shown?.let(::discFormat)
+        var pointer: MorePlayStream? = null
+        var inspected = if (declared == null && shouldInspect(source, shown, endpoint.media != null)) {
+            inspect(session, item.id, source.id) {
+                inspectEndpoint(session, endpoint) { pointer = it }
+            }
         } else null
+        val wrapper = endpoint.media
+        // Even an explicitly named film.iso.strm can deliver text at its playback endpoint.
+        // A preview can cache the format, but only this playback may supply its signed URL.
+        val declaredWrapper = declared != null && wrapper != null && (
+            StreamProbe.isGateway(wrapper.url.encodedPath) ||
+                listOfNotNull(wrapper.url.encodedPath, source.path, source.name, shown?.path, shown?.name).any {
+                    it.substringBefore('?').substringBefore('#').endsWith(".strm", true)
+                } || source.container.equals("strm", true) || shown?.container.equals("strm", true))
+        if (wrapper != null && pointer == null) {
+            if (declaredWrapper) pointer = probe.resolvePointer(wrapper)
+            else if (inspected?.textPointer == true) {
+                inspected = probe.inspectMorePlay(wrapper) { pointer = it }
+            }
+        }
+        val media = pointer ?: wrapper
+        val directUrl = pointer?.url?.toString() ?: endpoint.url
+        val disc = declared ?: pointer?.let { app.zmby.media.discPathFormat(it.url.encodedPath) } ?: inspected?.format
         val iso = disc == DiscFormat.Iso
         // Preserve the signed upstream URL. The Zidoo identifies HTTP images by the player-facing path.
         val needsIsoAlias = iso && directUrl.toHttpUrlOrNull()?.encodedPath?.endsWith(".iso", ignoreCase = true) != true
-        val relayName = if (iso) "disc.iso" else source.fileName
+        val fileName = if (media != null) source.fileName?.substringBefore('?')?.substringBefore('#') else source.fileName
+        val relayName = if (iso) "disc.iso" else fileName
         val transport = caps.get(session.capsKey).relay
         val retryUsed = java.util.concurrent.atomic.AtomicBoolean(false)
         suspend fun build(relayed: Boolean, attemptStartMs: Long = startPositionMs): PreparedPlayback {
             var relayUrl: String? = null
+            val relayFailure = java.util.concurrent.atomic.AtomicReference<String?>()
             try {
                 if (relayed) withContext(Dispatchers.IO) {
                     // Capture before returning to the caller so cancellation can still revoke it.
-                    relayUrl = requireNotNull(relay).register(directUrl, relayName, client.identity(session).userAgent)
+                    val localRelay = requireNotNull(relay)
+                    val external = media != null && !MorePlayStream.sameOrigin(media.url, requireNotNull(session.baseUrl.toHttpUrlOrNull()))
+                    relayUrl = if (media != null && (external || pointer != null)) {
+                        localRelay.register(media, relayName, relayFailure::set) {
+                            if (!caps.isMorePlay(session)) return@register null
+                            val fresh = client.playbackInfo(session, item.id, attemptStartMs, source.id, isPlayback = false)
+                            val same = fresh.mediaSources.firstOrNull { it.id == source.id && !it.loadingResource } ?: return@register null
+                            val freshMedia = endpoint(session, item.id, same, fresh.playSessionId).media ?: return@register null
+                            if (pointer != null) probe.resolvePointer(freshMedia) else freshMedia
+                        }
+                    } else if (media?.requiresHeaders == true) {
+                        localRelay.register(media, relayName, relayFailure::set, refresh = null)
+                    } else localRelay.register(directUrl, relayName, client.identity(session).userAgent)
                 }
                 val url = relayUrl ?: directUrl
                 val viaIntent = subtitles == SubtitleDelivery.IntentExtras
@@ -232,7 +308,7 @@ class PlaybackPreparer(
                 val externals = if (viaIntent) externalSubtitles(session, item, source) else emptyList()
                 ZLog.i(
                     TAG,
-                    "source ${source.id} via ${if (direct != null) "DirectStreamUrl" else "/Videos/stream"}; " +
+                    "source ${source.id} via ${if (endpoint.direct) "DirectStreamUrl" else "/Videos/stream"}; " +
                         "tracks emby=$tracks default=(${source.defaultAudioStreamIndex},${source.defaultSubtitleStreamIndex}) -> zidoo audio=$audioIdx sub=$subtitleIdx; external subs=${externals.size}",
                 )
                 // An external subtitle for com.zidoo.player: the video URL (direct or relay, unchanged) goes
@@ -257,7 +333,7 @@ class PlaybackPreparer(
                         loadingImageUrl = images.backdrop,
                         clearLogoUrl = images.logo,
                         subtitleSearchTitle = subtitleSearchTitle(item),
-                        fileName = source.fileName,
+                        fileName = fileName,
                         userAgent = client.identity(session).userAgent,
                         audioIdx = audioIdx,
                         subtitleIdx = subtitleIdx,
@@ -279,7 +355,10 @@ class PlaybackPreparer(
                     statusPaths = setOfNotNull(url, local?.uri),
                     releaseRelay = { relayUrl?.let { relay?.unregister(it) } },
                     selection = PlaybackSelection.capture(source, picked),
-                    version = source, disc = disc,
+                    version = if (media != null) source.forDisplayCache() else source,
+                    disc = disc,
+                    relaysRequiredHeaders = media?.requiresHeaders == true,
+                    relayFailure = relayFailure::get,
                 )
             } catch (e: Exception) {
                 relayUrl?.let { relay?.unregister(it) }
@@ -289,7 +368,7 @@ class PlaybackPreparer(
         // The system player cannot use the proxy: a proxied line plays through the relay, which can.
         val viaProxy = relay != null && proxied(directUrl)
         if (viaProxy) ZLog.i(TAG, "line goes through the proxy; playing through the local relay")
-        return build(usesRelay(caps.get(session.capsKey)) || viaProxy || needsIsoAlias)
+        return build(usesRelay(caps.get(session.capsKey)) || viaProxy || needsIsoAlias || media?.requiresHeaders == true)
     }
 
     /**

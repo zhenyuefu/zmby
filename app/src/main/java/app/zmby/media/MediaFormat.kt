@@ -71,7 +71,7 @@ fun displayPath(value: String?): String? {
 /** Keep the format hint, never the playback URL, in display caches. Playback fetches a fresh URL. */
 fun MediaSourceInfo.forDisplayCache(): MediaSourceInfo {
     val cachedType = discFormat(this)?.name ?: videoType
-    return copy(name = displayPath(name), path = displayPath(path), videoType = cachedType, directStreamUrl = null,
+    return copy(name = displayPath(name), path = displayPath(path), videoType = cachedType, directStreamUrl = null, requiredHttpHeaders = null, addApiKey = null,
         mediaStreams = mediaStreams.map { it.copy(path = displayPath(it.path), deliveryUrl = null) })
 }
 

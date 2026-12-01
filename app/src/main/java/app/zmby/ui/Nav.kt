@@ -101,7 +101,7 @@ fun play(context: Context, ref: ServerItem, startMs: Long, mediaSourceId: String
     launch: (android.content.Intent) -> Unit = context::startActivity) {
     require(ref.server != "catalog") { "Catalogue entries have no playback address" }
     val app = context.zmby
-    val json = app.library.itemJson(ref.item)
+    val json = app.library.itemJson(ref)
     launch(PlaybackActivity.intent(context, ref.server, json, startMs, mediaSourceId, tracks, app.putHandoff(if (bluRayMenu) emptyList() else alternates, copies), bluRayMenu))
 }
 

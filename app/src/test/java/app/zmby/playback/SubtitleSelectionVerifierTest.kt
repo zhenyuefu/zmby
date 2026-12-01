@@ -10,6 +10,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class SubtitleSelectionVerifierTest {
     private val ours = "/storage/emulated/0/Download/zmby-playback/s1/zmby_k.strm"
 
