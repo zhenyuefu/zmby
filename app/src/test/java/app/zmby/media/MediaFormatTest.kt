@@ -75,6 +75,15 @@ class MediaFormatTest {
     }
 
     @Test
+    fun versionOrderHandlesMissingBitratesWithinTheSameTier() {
+        val known = source("known", video(3840, 2160), bitrate = 25_658_678)
+        val unknown = known.copy(id = "unknown", bitrate = null)
+        val zero = known.copy(id = "zero", bitrate = 0)
+        assertEquals(listOf(known, unknown), listOf(unknown, known).sortedWith(versionOrder))
+        assertEquals(0, versionOrder.compare(unknown, zero))
+    }
+
+    @Test
     fun durations() {
         assertEquals("1:12:08", formatClock(4_328_000))
         assertEquals("2 小时 46 分", formatDuration(9_972_000))

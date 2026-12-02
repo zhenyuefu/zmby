@@ -10,6 +10,9 @@ import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
 import java.util.Locale
+import okio.Buffer
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
 
 /** Validated headers belong to this playback URL only. Instances are never serialized. */
 internal class MorePlayStream(val url: HttpUrl, private val headers: Map<String, String>, private val agent: String) {
@@ -31,7 +34,18 @@ internal class MorePlayStream(val url: HttpUrl, private val headers: Map<String,
 
     fun sameRequest(other: MorePlayStream) = url == other.url && headers == other.headers && agent == other.agent
 
+    /** Compare playback requests without retaining their URL, token or header values in the format cache. */
+    fun formatCacheKey(): ByteString {
+        val fields = Buffer().writeUtf8(url.toString()).writeByte(0).writeUtf8(agent).writeByte(0)
+        for ((name, value) in headers.toSortedMap()) {
+            fields.writeUtf8(name).writeByte(0).writeUtf8(value).writeByte(0)
+        }
+        return fields.hmacSha256(cacheSalt)
+    }
+
     companion object {
+        const val REFUSED = "上游返回 HTTP 412，已停止本次取流，请稍后再试"
+        private val cacheSalt = ByteArray(32).also(java.security.SecureRandom()::nextBytes).toByteString()
         fun create(url: String, base: String, required: PlaybackHeaders?, agent: String): MorePlayStream {
             val target = url.toHttpUrl()
             val headers = mutableMapOf<String, String>()

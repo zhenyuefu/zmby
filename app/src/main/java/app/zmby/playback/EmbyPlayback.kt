@@ -211,7 +211,7 @@ class PlaybackPreparer(
     }
 
     private suspend fun inspectEndpoint(session: ServerSession, endpoint: Endpoint, onPointer: (MorePlayStream) -> Unit = {}): DiscInspection? =
-        if (endpoint.media != null) probe.inspectMorePlay(endpoint.media, onPointer) else probe.inspectDisc(endpoint.url, client.identity(session).userAgent)
+        if (endpoint.media != null) probe.inspectMorePlay(endpoint.media, onPointer = onPointer) else probe.inspectDisc(endpoint.url, client.identity(session).userAgent)
 
     suspend fun prepare(
         session: ServerSession,
@@ -265,8 +265,8 @@ class PlaybackPreparer(
                 } || source.container.equals("strm", true) || shown?.container.equals("strm", true))
         if (wrapper != null && pointer == null) {
             if (declaredWrapper) pointer = probe.resolvePointer(wrapper)
-            else if (inspected?.textPointer == true) {
-                inspected = probe.inspectMorePlay(wrapper) { pointer = it }
+            else if (inspected?.pointerKey != null) {
+                inspected = probe.inspectMorePlay(wrapper, previous = inspected) { pointer = it }
             }
         }
         val media = pointer ?: wrapper
@@ -278,6 +278,8 @@ class PlaybackPreparer(
         val fileName = if (media != null) source.fileName?.substringBefore('?')?.substringBefore('#') else source.fileName
         val relayName = if (iso) "disc.iso" else fileName
         val transport = caps.get(session.capsKey).relay
+        val path = media?.url?.encodedPath.orEmpty()
+        val quarkProxy = path.contains("/spider/") && path.substringAfter("/spider/").contains("/proxy/quark/")
         val retryUsed = java.util.concurrent.atomic.AtomicBoolean(false)
         suspend fun build(relayed: Boolean, attemptStartMs: Long = startPositionMs): PreparedPlayback {
             var relayUrl: String? = null
@@ -288,16 +290,17 @@ class PlaybackPreparer(
                     val localRelay = requireNotNull(relay)
                     val external = media != null && !MorePlayStream.sameOrigin(media.url, requireNotNull(session.baseUrl.toHttpUrlOrNull()))
                     relayUrl = if (media != null && (external || pointer != null)) {
-                        localRelay.register(media, relayName, relayFailure::set) {
+                        localRelay.register(media, relayName, relayFailure::set, cacheDisc = iso) {
                             if (!caps.isMorePlay(session)) return@register null
                             val fresh = client.playbackInfo(session, item.id, attemptStartMs, source.id, isPlayback = false)
                             val same = fresh.mediaSources.firstOrNull { it.id == source.id && !it.loadingResource } ?: return@register null
                             val freshMedia = endpoint(session, item.id, same, fresh.playSessionId).media ?: return@register null
                             if (pointer != null) probe.resolvePointer(freshMedia) else freshMedia
                         }
-                    } else if (media?.requiresHeaders == true) {
-                        localRelay.register(media, relayName, relayFailure::set, refresh = null)
-                    } else localRelay.register(directUrl, relayName, client.identity(session).userAgent)
+                    } else if (media != null && (media.requiresHeaders || (iso && quarkProxy))) {
+                        localRelay.register(media, relayName, relayFailure::set, cacheDisc = iso, refresh = null)
+                    } else localRelay.register(directUrl, relayName, client.identity(session).userAgent,
+                        cacheDisc = iso && media != null, onMorePlayFailure = if (media != null) relayFailure::set else null)
                 }
                 val url = relayUrl ?: directUrl
                 val viaIntent = subtitles == SubtitleDelivery.IntentExtras
@@ -368,7 +371,8 @@ class PlaybackPreparer(
         // The system player cannot use the proxy: a proxied line plays through the relay, which can.
         val viaProxy = relay != null && proxied(directUrl)
         if (viaProxy) ZLog.i(TAG, "line goes through the proxy; playing through the local relay")
-        return build(usesRelay(caps.get(session.capsKey)) || viaProxy || needsIsoAlias || media?.requiresHeaders == true)
+        val quarkDisc = relay != null && iso && transport == Override.Auto && quarkProxy
+        return build(quarkDisc || usesRelay(caps.get(session.capsKey)) || viaProxy || needsIsoAlias || media?.requiresHeaders == true)
     }
 
     /**
@@ -381,7 +385,7 @@ class PlaybackPreparer(
         val key = session.capsKey
         var known = caps.get(key)
         if (known.streamStale(now())) {
-            val check = probe.check(url, client.identity(session).userAgent)
+            val check = probe.check(url, client.identity(session).userAgent, morePlay = caps.isMorePlay(session))
             if (check != null) {
                 known = caps.update(key) {
                     it.copy(rangePrefix = check.rangePrefix, redirects = check.redirect != null, streamCheckedAt = now())

@@ -285,7 +285,7 @@ fun progressFraction(item: BaseItemDto): Float {
 /** Sort inside a server card: quality, then non-ISO, then bitrate (ui-spec §2.2). */
 val versionOrder: Comparator<MediaSourceInfo> = compareBy<MediaSourceInfo> { qualityTier(it).ordinal }
     .thenBy { isDiscImage(it) }
-    .thenByDescending { it.bitrate ?: 0 }
+    .thenByDescending { it.bitrate ?: 0L }
 
 data class KeyValue(val key: String, val value: String)
 

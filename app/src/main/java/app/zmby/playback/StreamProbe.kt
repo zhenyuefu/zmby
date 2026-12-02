@@ -16,7 +16,7 @@ data class ProbeResult(val status: Int, val location: String?, val maxAgeSeconds
 }
 
 /** A successful HTTP response may still have an opaque filename. */
-internal data class DiscInspection(val format: DiscFormat?, val recognized: Boolean = true, val textPointer: Boolean = false)
+internal data class DiscInspection(val format: DiscFormat?, val recognized: Boolean = true, val pointerKey: okio.ByteString? = null)
 
 /** The outcome of probing a server's stream URL once. */
 data class StreamCheck(
@@ -40,15 +40,17 @@ class StreamProbe(http: OkHttpClient, private val userAgent: String) {
     private val morePlayClient = MorePlayStream.client(discClient)
     private class Hint(val answer: DiscInspection, val inspectBody: Boolean, val pointer: MorePlayStream?)
 
-    // Only the format and the presence of a pointer enter the version cache.
-    internal suspend fun inspectMorePlay(stream: MorePlayStream, onPointer: (MorePlayStream) -> Unit = {}): DiscInspection? =
+    // Only the format and a process-local fingerprint of the pointer enter the version cache.
+    internal suspend fun inspectMorePlay(stream: MorePlayStream, previous: DiscInspection? = null, onPointer: (MorePlayStream) -> Unit = {}): DiscInspection? =
         kotlinx.coroutines.withTimeoutOrNull(8_000) {
             val hint = firstRange(stream, allowPointer = true) ?: return@withTimeoutOrNull null
             val target = hint.pointer ?: return@withTimeoutOrNull inspectWindow(stream, hint)
             onPointer(target)
+            val key = target.formatCacheKey()
+            if (previous?.pointerKey == key && previous.recognized) return@withTimeoutOrNull previous
             val format = discPathFormat(target.url.encodedPath)?.let { DiscInspection(it) }
                 ?: firstRange(target, allowPointer = false)?.let { inspectWindow(target, it) }
-            (format ?: DiscInspection(null, recognized = false)).copy(textPointer = true)
+            (format ?: DiscInspection(null, recognized = false)).copy(pointerKey = key)
         }
 
     internal suspend fun resolvePointer(stream: MorePlayStream): MorePlayStream? =
@@ -121,6 +123,11 @@ class StreamProbe(http: OkHttpClient, private val userAgent: String) {
             call.enqueue(object : okhttp3.Callback {
                 override fun onFailure(call: okhttp3.Call, e: java.io.IOException) = continuation.resumeWith(Result.success(null))
                 override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                    if (response.code == 412) {
+                        response.close()
+                        continuation.resumeWith(Result.failure(app.zmby.emby.EmbyException(MorePlayStream.REFUSED, 412)))
+                        return
+                    }
                     val result = try { response.use(read) } catch (_: java.io.IOException) { null }
                     continuation.resumeWith(Result.success(result))
                 }
@@ -163,13 +170,15 @@ class StreamProbe(http: OkHttpClient, private val userAgent: String) {
     }
 
     /** Null when the server could not be reached; the caller then plays the URL unchanged. */
-    suspend fun check(url: String, userAgent: String = this.userAgent): StreamCheck? {
+    suspend fun check(url: String, userAgent: String = this.userAgent, morePlay: Boolean = false): StreamCheck? {
         val current = StreamUrls.prefixOf(url)
         val first = probe(url, userAgent) ?: return null
+        if (morePlay && first.status == 412) throw app.zmby.emby.EmbyException(MorePlayStream.REFUSED, 412)
         if (first.isRedirect || first.honorsRange) return StreamCheck(current, first.takeIf { it.isRedirect })
         // 200 (Range ignored) or an error under this prefix: try the other one.
         val other = StreamUrls.otherPrefix(current)
         val second = probe(StreamUrls.withPrefix(url, other), userAgent)
+        if (morePlay && second?.status == 412) throw app.zmby.emby.EmbyException(MorePlayStream.REFUSED, 412)
         return when {
             second != null && (second.honorsRange || second.isRedirect) -> StreamCheck(other, second.takeIf { it.isRedirect })
             first.status in 200..299 -> StreamCheck(current, null)

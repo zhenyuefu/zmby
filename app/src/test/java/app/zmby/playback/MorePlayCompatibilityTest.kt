@@ -1,5 +1,6 @@
 package app.zmby.playback
 
+import app.zmby.data.Override as RelayOverride
 import app.zmby.data.MemoryCapsStore
 import app.zmby.data.isMorePlay
 import app.zmby.data.recordProduct
@@ -93,6 +94,29 @@ class MorePlayCompatibilityTest {
                     assertEquals(null, received.first { it.method == "GET" }.getHeader("Referer"))
                 }
                 result.releaseRelay()
+            } finally { relay.stop() }
+        }
+    }
+
+    @Test fun autoRelaysConfirmedMorePlaySpiderQuarkIsoWithANativeSuffix() = runBlocking {
+        MockWebServer().use { server ->
+            val path = "/spider/test/proxy/quark/movie.ISO"
+            val session = session(server)
+            val relay = StreamRelay(http, "test")
+            try {
+                for ((confirmed, setting) in listOf(true to RelayOverride.Auto, true to RelayOverride.Off,
+                    false to RelayOverride.Auto)) {
+                    caps.recordProduct(session.id, session.baseUrl, if (confirmed) brand else brand.copy(productName = "Emby"))
+                    caps.update(session.id) { it.copy(relay = setting, rangePrefix = "", streamCheckedAt = System.currentTimeMillis()) }
+                    server.enqueue(MockResponse().setBody("""{"MediaSources":[{"Id":"v","Path":"$path","DirectStreamUrl":"$path","AddApiKeyToDirectStreamUrl":false}]}"""))
+                    val prepared = PlaybackPreparer(client, StreamProbe(http, "test"), caps, relay)
+                        .prepare(session, BaseItemDto(id = "film"), 0, "v")
+                    val expected = confirmed && setting == RelayOverride.Auto
+                    assertEquals(expected, prepared.launch.uri.endsWith("/disc.iso"))
+                    assertEquals("POST", server.takeRequest().method)
+                    prepared.releaseRelay()
+                }
+                assertEquals(3, server.requestCount)
             } finally { relay.stop() }
         }
     }
@@ -216,6 +240,94 @@ class MorePlayCompatibilityTest {
             assertEquals(DiscFormat.Iso, result.disc)
             assertEquals(if (named) 1 else 2, revision)
             assertEquals(server.url("/real.ISO?signature=rev${revision}%2Bok").toString(), result.launch.uri)
+        }
+    }
+
+    @Test fun previewAndPlayReadAnUnchangedOpaquePointerOnlyOnce() = runBlocking {
+        for (change in listOf("none", "url", "header")) MockWebServer().use { server ->
+            var revision = 0
+            val mediaRanges = CopyOnWriteArrayList<String?>()
+            val wrapper = "/emby/Videos/v/stream.mp4"
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when {
+                    request.method == "POST" -> {
+                        revision++
+                        val ua = if (change == "header") "Source$revision" else "Source"
+                        MockResponse().setBody("""{"MediaSources":[{"Id":"v","Path":"$wrapper","DirectStreamUrl":"$wrapper","AddApiKeyToDirectStreamUrl":false,"RequiredHttpHeaders":{"User-Agent":"$ua"}}]}""")
+                    }
+                    request.requestUrl!!.encodedPath == wrapper -> {
+                        val signature = if (change == "url") revision else 1
+                        MockResponse().setBody(server.url("/jump/opaque?sig=$signature").toString())
+                    }
+                    request.requestUrl!!.encodedPath == "/jump/opaque" -> MockResponse().setResponseCode(302)
+                        .setHeader("Location", if (change != "none" && revision == 2) "/movie.mkv" else "/movie.ISO")
+                    else -> {
+                        mediaRanges += request.getHeader("Range")
+                        MockResponse().setResponseCode(206).setBody("x")
+                    }
+                }
+            }
+            val session = session(server)
+            caps.recordProduct(session.id, session.baseUrl, brand)
+            val relay = StreamRelay(http, "test")
+            try {
+                val preparer = PlaybackPreparer(client, StreamProbe(http, "test"), caps, relay)
+                val shown = MediaSourceInfo(id = "v", path = wrapper)
+                preparer.inspectSelectedDisc(session, "film", shown)
+                val result = preparer.prepare(session, BaseItemDto(id = "film", mediaSources = listOf(shown)), 0, "v")
+                assertEquals(if (change == "none") DiscFormat.Iso else null, result.disc)
+                assertEquals(if (change == "none") listOf("bytes=0-0") else List(2) { "bytes=0-0" }, mediaRanges)
+                if (change == "none") {
+                    // The six GETs observed on the Z9X 8K, including the actual seek.
+                    val playerRanges = listOf(null, "bytes=25032704-", "bytes=24983552-", "bytes=1081344-", "bytes=733184-", "bytes=14206976-")
+                    for (range in playerRanges) {
+                        val request = Request.Builder().url(result.launch.uri).apply { range?.let { header("Range", it) } }.build()
+                        http.newCall(request).execute().use { assertEquals("x", it.body!!.string()) }
+                    }
+                    assertEquals(listOf("bytes=0-0") + playerRanges, mediaRanges)
+                }
+                result.releaseRelay()
+            } finally { relay.stop() }
+        }
+    }
+
+    @Test fun upstream412StopsLaterHeadAndRangeRequestsForThatRelayOnly() {
+        MockWebServer().use { server ->
+            val url = server.url("/media").toString()
+            val relay = StreamRelay(http, "test")
+            val stream = MorePlayStream.create(url, url, headers("User-Agent" to "test"), "test")
+            fun fetch(local: String, method: String) = http.newCall(Request.Builder().url(local)
+                .method(method, null).header("Range", "bytes=42-60").build()).execute().use { it.code }
+            try {
+                for (gateway in listOf(false, true)) {
+                    val before = server.requestCount
+                    server.enqueue(MockResponse().setResponseCode(412))
+                    var reason: String? = null
+                    val local = if (gateway) relay.register(url, "disc.iso", onMorePlayFailure = { reason = it })
+                        else relay.register(stream, "disc.iso", { reason = it }) { error("412 must not refresh a link") }
+                    for (method in listOf("GET", "HEAD", "GET")) assertEquals(412, fetch(local, method))
+                    assertEquals(before + 1, server.requestCount)
+                    assertTrue(reason.orEmpty().contains("412"))
+                    relay.unregister(local)
+                }
+                val fresh = relay.register(stream, "disc.iso", refresh = null)
+                server.enqueue(MockResponse().setResponseCode(206).setBody("x"))
+                assertEquals(206, fetch(fresh, "GET"))
+            } finally { relay.stop() }
+        }
+    }
+
+    @Test fun refusedProbeStopsBeforeTryingAnotherPrefixOrLaunching() = runBlocking {
+        MockWebServer().use { server ->
+            val url = server.url("/Videos/v/stream.mp4").toString()
+            val probe = StreamProbe(http, "test")
+            server.enqueue(MockResponse().setResponseCode(412))
+            val prefixError = runCatching { probe.check(url, morePlay = true) }.exceptionOrNull()
+            assertEquals(412, (prefixError as EmbyException).code)
+            server.enqueue(MockResponse().setResponseCode(412))
+            val error = runCatching { probe.inspectMorePlay(MorePlayStream.create(url, url, null, "test")) }.exceptionOrNull()
+            assertEquals(412, (error as EmbyException).code)
+            assertEquals(2, server.requestCount)
         }
     }
 
