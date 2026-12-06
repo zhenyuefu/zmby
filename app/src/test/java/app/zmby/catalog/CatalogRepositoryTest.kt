@@ -227,6 +227,36 @@ class CatalogRepositoryTest {
             language = "zh-TW"; assertNull(repo.cached(ref)); assertNull(repo.recent(ref))
         }
     }
+    @Test fun `detail credits and collection are delivered while images are held back`() = runBlocking {
+        MockWebServer().use { server ->
+            val gate = java.util.concurrent.CountDownLatch(1)
+            server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    if (request.requestUrl!!.encodedPath.endsWith("/images")) {
+                        gate.await(6, TimeUnit.SECONDS)
+                        return MockResponse().setBody(images)
+                    }
+                    return MockResponse().setBody("""{"original_title":"Film","belongs_to_collection":{"id":7},
+                        "credits":{"cast":[{"id":1,"name":"Actor"}]}}""")
+                }
+            }
+            val cache = MemoryCache()
+            val repo = CatalogRepository(CatalogHttp(OkHttpClient(), cache, { "test" }, server.url("/3/").toString()),
+                cache, { "zh-CN" }, { "zh-CN" }, { "zh-CN" }, { false })
+            val first = CompletableDeferred<CatalogWork>()
+            val logo = CompletableDeferred<String?>()
+            val load = async { repo.detailWork(CatalogId("tmdb", "movie", "2"), { first.complete(it) }, { logo.complete(it) }) }
+            try {
+                val early = withTimeout(4000) { first.await() }
+                assertEquals("Actor", early.cast.single().name)
+                assertEquals("7", early.collectionId)
+                assertFalse(load.isCompleted)
+            } finally { gate.countDown() }
+            assertNull(load.await().preferredLogo)
+            assertNull(logo.await())
+        }
+    }
+
     @Test fun `season heading uses cached work summaries then enriches from the existing episode response`() = runBlocking {
         MockWebServer().use { server ->
             val dao = MemoryCache()

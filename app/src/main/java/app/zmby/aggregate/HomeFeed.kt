@@ -80,20 +80,24 @@ class HomeFeed(private val library: Library, private val fanOut: FanOut, private
         }
     }
 
-    fun rows(servers: HomeServers): Flow<HomeRows> {
+    fun rows(
+        servers: HomeServers,
+        cards: Flow<List<WatchCard>> = watching.cards(servers.watch, servers.watchOrder),
+        additions: Flow<HomeRows> = latestRows(servers),
+    ): Flow<HomeRows> {
+        val watchLoaded = store.db.lists().listsFlow(servers.watch.map(WatchingFeed::resumeKey))
+            .map { rows -> rows.any { it.fetchedAt > 0 } }.distinctUntilChanged()
+        return kotlinx.coroutines.flow.combine(cards, additions, watchLoaded) { watching, latest, loaded ->
+            latest.copy(watching = watching, loaded = latest.loaded || loaded || watching.isNotEmpty())
+        }.flowOn(Dispatchers.Default)
+    }
+
+    fun latestRows(servers: HomeServers): Flow<HomeRows> {
         val keys = servers.latest.map(::latestKey)
-        val latest = store.listsFlow(keys).map { lists ->
+        return store.listsFlow(keys).map { lists ->
             val hits = servers.latest.flatMap { s -> lists[latestKey(s)]?.items.orEmpty().filterNot { it.item.type == "Episode" }.mapIndexed { i, r -> Hit(r, servers.order[s] ?: Int.MAX_VALUE, i) } }
-            HomeMerge.latest(hits) to lists.values.any { it.fetchedAt > 0 }
-        }
-        val watchKeys = servers.watch.map(WatchingFeed::resumeKey)
-        return kotlinx.coroutines.flow.combine(latest, watching.cards(servers.watch, servers.watchOrder), store.db.lists().listsFlow(watchKeys).map { rows -> rows.any { it.fetchedAt > 0 } }.distinctUntilChanged()) { (l, loaded), cards, watchLoaded ->
-            HomeRows(
-                watching = cards,
-                latest = l.first,
-                latestCopies = l.second,
-                loaded = loaded || watchLoaded,
-            )
+            val (items, copies) = HomeMerge.latest(hits)
+            HomeRows(emptyList(), items, copies, lists.values.any { it.fetchedAt > 0 })
         }.flowOn(Dispatchers.Default)
     }
 

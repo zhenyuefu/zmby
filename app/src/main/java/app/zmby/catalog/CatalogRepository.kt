@@ -59,11 +59,15 @@ class CatalogRepository(private val api: CatalogHttp, private val cache: Catalog
         return (translated + listOfNotNull(body.str(field), body.str("original_$field")) + alternative).filter { it.isNotBlank() }.distinct()
     }
     suspend fun work(ref: CatalogId): CatalogWork = withContext(Dispatchers.IO) {
-        val result = if (ref.source == "tmdb") tmdb(ref) else bangumi(ref)
         val key = viewKey(ref)
+        val result = if (ref.source == "tmdb") tmdb(ref) else bangumi(ref)
+        saveWork(key, result)
+    }
+
+    private suspend fun saveWork(key: String, result: CatalogWork): CatalogWork {
         cache.put(CatalogCache(key, api.json.encodeToString(CatalogWork.serializer(), result), System.currentTimeMillis()))
         remember(key, result)
-        result
+        return result
     }
     /** No title guesses: use the server's explicit external ID, or Bangumi-data's unique alias. */
     suspend fun resolve(item: BaseItemDto): CatalogId? = withContext(Dispatchers.IO) {
@@ -176,12 +180,60 @@ class CatalogRepository(private val api: CatalogHttp, private val cache: Catalog
             (row.str("release_date") ?: row.str("first_air_date"))?.take(4)?.toIntOrNull(), row.dec("vote_average"),
             backdrop = art(row.str("backdrop_path")), ids = mapOf("Tmdb" to id), originalLanguage = row.str("original_language"))
     }
-    private suspend fun tmdb(ref: CatalogId): CatalogWork = coroutineScope {
+    private suspend fun tmdb(ref: CatalogId): CatalogWork {
+        val body = tmdbBody(ref, textLanguage())
+        val original = body.originalLanguage ?: "en"
+        val images = api.tmdb("${ref.kind}/${ref.id}/images", mapOf("include_image_language" to listOf(posterLanguage(), logoLanguage(), original, "null").distinct().joinToString(",")))
+        return withArtwork(body, images, posterLanguage(), logoLanguage())
+    }
+
+    /** Detail consumers can use credits, season and collection IDs before artwork is available. */
+    suspend fun detailWork(ref: CatalogId, onBody: (CatalogWork) -> Unit, onLogo: (String?) -> Unit): CatalogWork = withContext(Dispatchers.IO) {
+        if (ref.source != "tmdb") return@withContext work(ref)
         val lang = textLanguage()
+        val posters = posterLanguage()
+        val logos = logoLanguage()
+        val key = viewKey(ref)
+        val previous = synchronized(recent) { recent[key] }
+        val artwork = async {
+            try {
+                // All language tags are needed to select original-language fallbacks without waiting for the body.
+                api.tmdb("${ref.kind}/${ref.id}/images").also { images ->
+                    onLogo(preferredLogo(images, logos))
+                }
+            } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+        }
+        val body = try {
+            tmdbBody(ref, lang)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // A server-backed screen can still use the requested Logo if the text endpoint failed.
+            artwork.await()
+            throw e
+        }
+        val preview = if (previous == null) body else body.copy(poster = previous.poster, backdrop = previous.backdrop,
+            logo = previous.logo, preferredLogo = previous.preferredLogo)
+        onBody(preview)
+        val images = artwork.await() ?: return@withContext preview
+        saveWork(key, withArtwork(body, images, posters, logos))
+    }
+
+    private fun preferredLogo(images: JsonObject, language: String) =
+        art(ArtworkLanguage.choose(images.rows("logos"), language, language), "w500")
+
+    private fun withArtwork(body: CatalogWork, images: JsonObject, posters: String, logos: String): CatalogWork {
+        val original = body.originalLanguage ?: "en"
+        return body.copy(poster = art(ArtworkLanguage.choose(images.rows("posters"), posters, original)),
+            backdrop = art(ArtworkLanguage.choose(images.rows("backdrops"), posters, original, neutral = true), "w1280"),
+            logo = art(ArtworkLanguage.choose(images.rows("logos"), logos, original), "w500"),
+            preferredLogo = preferredLogo(images, logos))
+    }
+
+    private suspend fun tmdbBody(ref: CatalogId, lang: String): CatalogWork {
         val creditsKey = if (ref.kind == "tv") "aggregate_credits" else "credits"
         val body = api.tmdb("${ref.kind}/${ref.id}", mapOf("language" to lang, "append_to_response" to "translations,external_ids,$creditsKey"))
         val original = body.str("original_language") ?: "en"
-        val images = api.tmdb("${ref.kind}/${ref.id}/images", mapOf("include_image_language" to listOf(posterLanguage(), logoLanguage(), original, "null").distinct().joinToString(",")))
         val translations = body.child("translations").rows("translations")
         fun translated(language: String): JsonObject? {
             val parts = language.split('-')
@@ -199,14 +251,11 @@ class CatalogRepository(private val api: CatalogHttp, private val cache: Catalog
         } + castBody.rows("crew").filter { p -> p.str("job") in setOf("Director", "Writer", "Screenplay") || p.rows("jobs").any { it.str("job") in setOf("Director", "Writer", "Screenplay") } }
             .mapNotNull { p -> p.str("id")?.let { CatalogPerson("tmdb", it, p.str("name").orEmpty(), p.str("job") ?: p.rows("jobs").mapNotNull { it.str("job") }.distinct().joinToString(" · "), art(p.str("profile_path"), "w185")) } }
         val ids = mapOf("Tmdb" to ref.id) + body.child("external_ids").let { ext -> listOfNotNull(ext.str("imdb_id")?.let { "Imdb" to it }, ext.str("tvdb_id")?.let { "Tvdb" to it }).toMap() }
-        CatalogWork(ref, text(titleField) ?: originalTitle, originalTitle, text("overview").orEmpty(),
+        return CatalogWork(ref, text(titleField) ?: originalTitle, originalTitle, text("overview").orEmpty(),
             (body.str("release_date") ?: body.str("first_air_date"))?.take(4)?.toIntOrNull(), body.dec("vote_average"),
             body.rows("genres").mapNotNull { it.str("name") },
-            art(ArtworkLanguage.choose(images.rows("posters"), posterLanguage(), original)),
-            art(ArtworkLanguage.choose(images.rows("backdrops"), posterLanguage(), original, neutral = true), "w1280"),
-            art(ArtworkLanguage.choose(images.rows("logos"), logoLanguage(), original), "w500"),
-            body.rows("seasons").mapNotNull { s -> s.num("season_number")?.let { CatalogSeason(it, s.str("name") ?: "第 $it 季", s.num("episode_count") ?: 0, s.str("air_date"), s.str("overview"), s.dec("vote_average")) } },
-            cast.groupBy { it.key }.values.map { people -> people.first().copy(role = people.map { it.role }.filter { it.isNotBlank() }.distinct().joinToString(" · ")) }, ids,
+            seasons = body.rows("seasons").mapNotNull { s -> s.num("season_number")?.let { CatalogSeason(it, s.str("name") ?: "第 $it 季", s.num("episode_count") ?: 0, s.str("air_date"), s.str("overview"), s.dec("vote_average")) } },
+            cast = cast.groupBy { it.key }.values.map { people -> people.first().copy(role = people.map { it.role }.filter { it.isNotBlank() }.distinct().joinToString(" · ")) }, ids = ids,
             aliases = names(body, titleField), originalLanguage = body.str("original_language"),
             collectionId = body.child("belongs_to_collection").str("id")?.takeIf { ref.kind == "movie" && it.toLongOrNull()?.let { n -> n > 0 } == true })
     }

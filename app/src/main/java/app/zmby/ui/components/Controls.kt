@@ -1,7 +1,5 @@
 package app.zmby.ui.components
 
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
@@ -23,7 +21,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -38,7 +35,6 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -310,19 +306,16 @@ fun SelectableRow(
     onFocus: (() -> Unit)? = null,
     label: String? = null,
     focusKey: String? = label,
-    animateFocus: Boolean = false,
     content: @Composable RowScope.(focused: Boolean) -> Unit,
 ) {
     val shape = RoundedCornerShape(radius)
     Focusable(onClick, modifier, shape = shape, focusedScale = 1.02f, outline = 0.dp, shadow = 0.dp, dimmed = dimmed, onFocus = onFocus, label = label, focusKey = focusKey, propagateMinConstraints = true) { focused ->
-        val focusAlpha by animateFloatAsState(if (focused) 1f else 0f, tween(if (animateFocus) 150 else 0), label = "row-focus")
-        CompositionLocalProvider(LocalContentColor provides lerp(Z.textPrimary, Z.onFocus, focusAlpha), LocalInverted provides (focusAlpha > 0.5f)) {
+        CompositionLocalProvider(LocalContentColor provides if (focused) Z.onFocus else Z.textPrimary, LocalInverted provides focused) {
             Row(
                 Modifier
                     .fillMaxWidth()
                     .background(if (selected && !selectedRing) Z.sel else if (tile) Z.tile else Color.Transparent, shape)
-                    .then(if (focused) Modifier.liftShadow(shape) else Modifier)
-                    .onFill(shape) { focusAlpha }
+                    .then(if (focused) Modifier.liftShadow(shape).onFill(shape) else Modifier)
                     .then(if (selected && selectedRing && !focused) Modifier.border(2.dp, Color.White.copy(alpha = 0.7f), shape) else Modifier)
                     .padding(padding),
                 verticalAlignment = Alignment.CenterVertically,

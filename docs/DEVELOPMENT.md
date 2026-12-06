@@ -85,6 +85,16 @@ python3 -I tools/perf_walk.py --serial emulator-5580 --mock http://127.0.0.1:809
 python3 -I tools/request_count.py /tmp/mock.log
 ```
 
+调试包在电影、剧集详情记录从进入组合到首次可用的服务器资料、目录资料和可播放片源，分别标为 `server`、`catalogue`、`playable`。Android 10 及以上且启用硬件加速时，走查 JSON 还包含 `key_to_focus_commit_ms`：方向键事件到焦点控件所在帧提交的 p50、p95、p99、最大值和样本数。只统计一秒内触发焦点转移的按键；边界按键、非焦点动作以及显示器实际呈现的时间需另外观察。请先核对场景实际打开的页面；在看卡的确认键可能起播，从电影或剧集网格进入详情更容易复现。比较两版时使用同一套 mock、缓存条件、分辨率与输入方式，等宿主构建结束后再走查。
+
+详情快速切栏还记录 `key_to_first_feedback_ms`。目标栏等待子控件时，首次反馈可由可见区块描边的帧提交触发；同一个按键只记一次，最终控件仍单独计时。两项都使用应用侧帧提交时间。`key_to_focus_acquired_ms` 单独记录方向键事件到具体控件取得输入焦点的耗时。专测折叠栏时，在单版本卡的版本行上确认按下能到音轨首行、按上能回到原版本，再运行 `detail-collapsed-toggle`，六次往返共 12 键。
+
+快速移焦场景可单独运行。先用遥控器把焦点放在首页「在看」第一张卡片，运行 `home-focus-burst`；或将焦点放在电影／剧集详情的播放按钮，运行 `detail-focus-burst`。两组都包含快速反向，按键之间等待 90 ms。长行测试从首页「最新添加」的第一张海报运行 `home-poster-sweep`，以 70 ms 间隔向右 12 次再向左 12 次。记录环境支持 `adb shell cmd input` 时，可在同一个设备 shell 内发送整组事件，例如：
+
+```bash
+python3 -I tools/perf_walk.py --serial emulator-5582 --input cmd --out /tmp/home-burst.json home-focus-burst
+```
+
 `--mock` 让走查在每个场景开始时向 mock 打标记，`request_count.py` 据此按场景统计请求数、各服务器与端点的分布，并列出同一服务器重复请求的相同 URL；给出场景名可看单个场景的明细。Baseline Profile 由 `:baselineprofile` 模块生成：连接一台 Android 13 及以上（或已 root）的模拟器或设备，按上文导入 `mock_emby.py --multi` 的服务器后运行下面的命令，结果写入 `app/src/release/generated/baselineProfiles/`（随源码提交）。Android 11 的盒子未 root 时不能生成。同一模块的冷启动基准（不预编译与使用 Profile 各 4 次）用 `./gradlew :baselineprofile:connectedBenchmarkReleaseAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=app.zmby.baselineprofile.StartupBenchmark`；在模拟器上它默认拒绝运行，只作参考时再加 `-Pandroid.testInstrumentationRunnerArguments.androidx.benchmark.suppressErrors=EMULATOR`。两者都只是测试模块，不进入 APK（其依赖 androidx.benchmark、uiautomator 均为 Apache-2.0，不随应用分发）。注意它们会在连接的设备上安装并在结束后卸载 `app.zmby`，设备上的服务器与缓存随之清空，只在专用模拟器上运行；`:baselineprofile:assemble` 也会触发这一步，只检查编译时用 `./gradlew :baselineprofile:compileNonMinifiedReleaseKotlin`。常规检查（`:app:` 的单元测试、lint 与构建）不连接设备。
 
 ```bash

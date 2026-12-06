@@ -44,6 +44,8 @@ internal enum class KeyMode { Pinyin, Abc }
  * card in place instead of replacing it (and keeps focus on it).
  */
 @androidx.compose.runtime.Immutable
+internal data class LooseSearchCard(val ref: ServerItem, val title: String, val serverName: String)
+
 internal data class SearchCard(val key: String, val ref: ServerItem, val image: String?, val title: String, val subtitle: String, val copies: Int)
 
 internal fun searchCardKeys(keys: List<String>): List<String> {
@@ -87,6 +89,14 @@ internal class SearchViewModel(private val app: ZmbyApp) : ViewModel() {
     val merged: StateFlow<Pair<List<Hit>?, MergeResult?>> = live.state.map { it.snapshot?.hits }.distinctUntilChanged()
         .map { hits -> hits to hits?.let { Merger.merge(it) } }
         .flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, null to null)
+
+    val loose = combine(merged, app.registry.lineup) { (_, result), servers ->
+        val names = servers.associate { it.id to it.name }
+        result?.unmerged.orEmpty().distinctBy { it.ref.key }.map { hit ->
+            val title = listOfNotNull(titleOf(hit.item), hit.item.productionYear?.let { "($it)" }).joinToString(" ")
+            LooseSearchCard(hit.ref, title, names[hit.server].orEmpty())
+        }
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     /** The merged works as cards: image URL, title and caption worked out here, not while composing. */
     val cards: StateFlow<List<SearchCard>> = combine(merged, app.cardFaces.version) { (_, result), _ ->

@@ -1,10 +1,23 @@
 package app.zmby.ui.screens
 
+import app.zmby.Diagnostics
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
+import androidx.compose.runtime.CompositionLocalProvider
+import app.zmby.ui.theme.detailPageScrollSpec
+import app.zmby.ui.theme.defaultScrollSpec
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
@@ -20,7 +33,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -28,6 +43,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusDirection
@@ -36,8 +52,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -61,7 +77,10 @@ import app.zmby.ui.FocusMemory
 import app.zmby.ui.LocalNavEntry
 import app.zmby.ui.rememberRetained
 import app.zmby.ui.theme.Z
+import app.zmby.ui.components.LocalSectionFocus
+import app.zmby.ui.components.SectionFocus
 import app.zmby.ui.components.detailGlass
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
@@ -71,15 +90,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 /*
  * Detail navigation (ui-spec §2.14). The page is the header and a column of blocks. 版本 and
  * 音轨与字幕 collapse to a summary bar while focus is elsewhere; 剧集, 合集, 演职人员 and 为你推荐 always
- * stay as they are. Moving between blocks is one transition: focus parks on the destination's
- * anchor, then in the same frame the destination expands and the source collapses while the page
- * aligns once to a row above every changing block; focus then returns to the block's last element.
+ * stay as they are. A prepared destination takes focus during key dispatch. Cold destinations
+ * park on the anchor until their first layout. Page alignment can then animate independently.
  */
 
 /** Where the alignment row rests, below the 140-high compact header. */
 private val SECTION_TOP = 170.dp
 
-/** Height change, content crossfade and page alignment share one duration and easing. */
+/** Duration of the page alignment after a section change. */
 private const val TRANSITION_MS = 200
 
 /** The names the hold hints use for each block. */
@@ -116,7 +134,7 @@ class Accordion(first: String) {
     internal var handoff by mutableStateOf<String?>(null)
         private set
     /** The blocks on the page in order (only those that have something to show). */
-    var order: List<String> = emptyList()
+    var order by mutableStateOf(emptyList<String>())
     /** Where focus goes Up from the first block (the header's play button). */
     var header: FocusRequester? = null
 
@@ -124,15 +142,22 @@ class Accordion(first: String) {
     private val entries = HashMap<String, FocusRequester>()
     private val anchors = HashMap<String, FocusRequester>()
     /** The element focused last in each block, by focus key, to return to when it is entered again. */
-    private val lastKeys = HashMap<String, String>()
+    private data class LastFocus(val key: String, val requester: FocusRequester?)
+    private val lastTargets = HashMap<String, LastFocus>()
     private val coordinates = HashMap<String, LayoutCoordinates>()
+    private var focusedBlock: String? = null
     private var navigation: Job? = null
     private var generation = 0
+    private var handoffInputAt = 0L
+    // The first layout of a newly expanded panel can transfer focus before its first draw.
+    private var onExpandedLayout: (() -> Unit)? = null
+    private var placingSection: String? = null
+    private val horizontalAfterLayout = ArrayDeque<FocusDirection>()
     private var heldJump = false
 
     // Bound by rememberAccordion on every composition.
     internal var scope: CoroutineScope? = null
-    internal var scroll: ScrollState? = null
+    internal var scroll: LazyListState? = null
     internal var memory: FocusMemory? = null
     internal var focusManager: FocusManager? = null
     internal var density = 1f
@@ -146,9 +171,15 @@ class Accordion(first: String) {
      * blocks recomposes only the blocks that collapse or expand, not the whole page.
      */
     fun arrange(blocks: List<String>, fallback: String? = null) {
+        val previous = order
         order = blocks
         androidx.compose.runtime.snapshots.Snapshot.withoutReadObservation {
-            if (active !in blocks && blocks.isNotEmpty()) active = fallback?.takeIf { it in blocks } ?: blocks.first()
+            if (active !in blocks && blocks.isNotEmpty()) {
+                val removed = focusedBlock == active
+                val nearest = previous.indexOf(active).coerceIn(blocks.indices)
+                active = if (removed) blocks[nearest] else fallback?.takeIf { it in blocks } ?: blocks.first()
+                if (removed) open(active)
+            }
         }
     }
 
@@ -174,14 +205,27 @@ class Accordion(first: String) {
     internal fun noteFocus(key: String) {
         // While a transition runs, lastKey still names the source's element (focus is on an anchor).
         val memory = memory ?: return
-        if (handoff != null || memory.restorePending) return
-        memory.lastKey?.let { lastKeys[key] = it }
+        if (key in COLLAPSIBLE || handoff != null || memory.restorePending) return
+        memory.lastKey?.let { last ->
+            val requester = memory.focusedTarget?.takeIf { it.first == last }?.second
+            recordFocus(key, last, requester)
+        }
     }
 
-    internal fun remembered(key: String): String? = lastKeys[key]
+    // A premeasured panel can receive focus before the previous panel has finished losing it.
+    // Save the requester supplied by the actual child, including on the first visit with no next key.
+    internal fun recordFocus(section: String, key: String, requester: FocusRequester?) {
+        val previous = lastTargets[section]
+        if (previous?.key != key || previous.requester !== requester) lastTargets[section] = LastFocus(key, requester)
+    }
 
-    internal fun gainedFocus(key: String) {
-        active = key
+    internal fun remembered(key: String): String? = lastTargets[key]?.key
+
+    internal fun blockFocus(key: String, focused: Boolean) {
+        if (focused) {
+            focusedBlock = key
+            if (placingSection == null || placingSection == key) active = key
+        } else if (focusedBlock == key) focusedBlock = null
     }
 
     /**
@@ -199,10 +243,49 @@ class Accordion(first: String) {
 
     internal fun noteLayout(key: String, c: LayoutCoordinates) { coordinates[key] = c }
 
+    internal fun drewOutline(key: String, view: android.view.View) {
+        if (handoff != key) return
+        if (!Diagnostics.enabled) return
+        if (handoffInputAt != 0L && handoffInputAt == Diagnostics.pendingFeedbackAt &&
+            coordinates[key]?.takeIf { it.isAttached }?.boundsInWindow()?.isEmpty == false) {
+            Diagnostics.sectionCueDrawn(view, handoffInputAt)
+        }
+    }
+
+    internal fun expandedLayout(key: String) {
+        if (placingSection != key) return
+        placingSection = null
+        val finishPlacement = onExpandedLayout
+        onExpandedLayout = null
+        finishPlacement?.invoke()
+        while (horizontalAfterLayout.isNotEmpty()) {
+            val direction = horizontalAfterLayout.removeFirst()
+            if (focusedBlock == key) focusManager?.moveFocus(direction)
+        }
+    }
+
+    // Focus can already be on a prepared row while its siblings still have no on-screen bounds.
+    // Preserve unhandled horizontal moves for the first placement of this same destination.
+    internal fun deferHorizontal(key: String, direction: Key): Boolean {
+        if (placingSection != key) return false
+        horizontalAfterLayout.addLast(when (direction) {
+            Key.DirectionLeft -> FocusDirection.Left
+            Key.DirectionRight -> FocusDirection.Right
+            else -> return false
+        })
+        return true
+    }
+
+    internal fun rememberedRequester(section: String, focusKey: String): FocusRequester? =
+        lastTargets[section]?.takeIf { it.key == focusKey }?.requester
+
     private fun topOf(key: String): Float? = coordinates[key]?.takeIf { it.isAttached }?.positionInRoot()?.y
 
     internal fun cancelNavigation() {
         navigation?.cancel()
+        onExpandedLayout = null
+        placingSection = null
+        horizontalAfterLayout.clear()
         navigation = null
         handoff = null
         heldJump = false
@@ -212,7 +295,7 @@ class Accordion(first: String) {
     fun showHeader() {
         cancelNavigation()
         val scroll = scroll ?: return
-        if (scroll.value > 0) navigation = scope?.launch { scroll.animateScrollTo(0, tween(TRANSITION_MS, easing = FastOutSlowInEasing)) }
+        if (scroll.canScrollBackward) navigation = scope?.launch { scroll.animateScrollToItem(0) }
     }
 
     /**
@@ -225,7 +308,12 @@ class Accordion(first: String) {
             val h = header ?: return false
             if (delta > 0) return false
             cancelNavigation()
-            navigation = scope?.launch { h.requestWhenReady() }
+            if (!runCatching { h.requestFocus() }.getOrDefault(false)) {
+                navigation = scope?.launch {
+                    scroll?.scrollToItem(0)
+                    if (!runCatching { h.requestFocus() }.getOrDefault(false)) h.requestWhenReady()
+                }
+            }
             return true
         }
         if (from in COLLAPSIBLE) heldJump = true
@@ -241,17 +329,59 @@ class Accordion(first: String) {
     fun open(to: String, delta: Int = 1, focusKey: String? = null) {
         val scope = scope ?: return
         navigation?.cancel()
+        onExpandedLayout = null
+        horizontalAfterLayout.clear()
+        placingSection = to.takeIf { !isExpanded(it) && it in order }
         val token = ++generation
+        handoffInputAt = Diagnostics.pendingFeedbackAt
         handoff = to
-        val remembered = focusKey ?: lastKeys[to]
+        val remembered = focusKey ?: remembered(to)
         val source = memory?.lastKey
+        val target = if (remembered == null) entry(to) else lastTargets[to]?.takeIf { it.key == remembered }?.requester
+        val index = order.indexOf(to)
+        if (index < 0) { handoff = null; return }
+        val mounted = topOf(to) != null
+        fun focusTarget() = target != null && runCatching { target.requestFocus() }.getOrDefault(false)
+        // A mounted control acknowledges this key in dispatch; scrolling can start afterwards.
+        if (mounted && focusTarget()) {
+            if (placingSection == to) onExpandedLayout = {
+                // A lazy row may have been replaced between premeasurement and placement.
+                if (focusedBlock != to && !focusTarget()) runCatching { entry(to).requestFocus() }
+            }
+            active = to
+            handoff = null
+            navigation = scope.launch { align(to) }
+            return
+        }
+        val placed = if (!isExpanded(to)) CompletableDeferred<Boolean>() else null
+        if (placed != null) {
+            onExpandedLayout = {
+                placed.complete(focusTarget())
+            }
+            if (mounted) runCatching { anchor(to).requestFocus() }
+        }
+        if (mounted) active = to
         navigation = scope.launch {
             try {
-                // The anchor is always placed, so focus can leave the source before it collapses.
-                if (!anchor(to).requestWhenReady(600)) return@launch
+                if (!mounted) scroll?.scrollToItem(index + 1, -(SECTION_TOP.value * density).toInt())
+                if (placed != null) {
+                    active = to
+                    // A lazy item can disappear during placement as the viewport or data changes.
+                    if (withTimeoutOrNull(300) { placed.await() } == true) {
+                        align(to)
+                        return@launch
+                    }
+                }
+                if (isExpanded(to) && focusTarget()) {
+                    active = to
+                    align(to)
+                    return@launch
+                }
+                if (!runCatching { anchor(to).requestFocus() }.getOrDefault(false) && !anchor(to).requestWhenReady(600)) return@launch
                 active = to
                 align(to)
-                if (restore(remembered) || entry(to).requestWhenReady(300)) return@launch
+                if (restore(remembered) || runCatching { entry(to).requestFocus() }.getOrDefault(false) ||
+                    entry(to).requestWhenReady(300)) return@launch
                 // From the anchor at the block's top, Down lands on its first control (the block's
                 // focus group keeps the search inside it).
                 if (focusManager?.moveFocus(FocusDirection.Down) == true) return@launch
@@ -260,7 +390,7 @@ class Accordion(first: String) {
                 // Nothing further that way: back to where focus came from.
                 else if (!restore(source)) header?.requestWhenReady()
             } finally {
-                if (generation == token) handoff = null
+                if (generation == token) { onExpandedLayout = null; handoff = null }
             }
         }
     }
@@ -274,9 +404,9 @@ class Accordion(first: String) {
 
     private fun CoroutineScope.align(key: String) {
         val scroll = scroll ?: return
-        val top = topOf(alignmentRow(key)) ?: return
-        val target = (scroll.value + top - SECTION_TOP.value * density).toInt().coerceAtLeast(0)
-        if (kotlin.math.abs(scroll.value - target) > 1) launch { scroll.animateScrollTo(target, tween(TRANSITION_MS, easing = FastOutSlowInEasing)) }
+        val top = topOf(alignmentRow(key)) ?: topOf(key) ?: return
+        val distance = top - SECTION_TOP.value * density
+        if (kotlin.math.abs(distance) > 1) launch { scroll.animateScrollBy(distance, tween(TRANSITION_MS, easing = FastOutSlowInEasing)) }
     }
 
     /** Returns focus to [key] once its element is composed in the expanded block. */
@@ -285,16 +415,19 @@ class Accordion(first: String) {
         if (key == null) return false
         memory.lastKey = key
         memory.beginRestore()
-        withTimeoutOrNull(300) { snapshotFlow { memory.restorePending }.first { !it } }
-        val ok = memory.restored
-        memory.restorePending = false
-        return ok
+        val request = memory.restoreRequest
+        try {
+            withTimeoutOrNull(300) { snapshotFlow { memory.restorePending }.first { !it } }
+            return memory.restoreRequest == request && memory.restored
+        } finally {
+            if (memory.restoreRequest == request) memory.restorePending = false
+        }
     }
 }
 
 /** Keeps the accordion of one detail page across recompositions and binds it to the page's scroll. */
 @Composable
-fun rememberAccordion(first: String, scroll: ScrollState): Accordion {
+fun rememberAccordion(first: String, scroll: LazyListState): Accordion {
     val accordion = rememberRetained("detailAccordion", first) { Accordion(first) }
     accordion.scope = rememberCoroutineScope()
     accordion.scroll = scroll
@@ -305,17 +438,38 @@ fun rememberAccordion(first: String, scroll: ScrollState): Accordion {
     return accordion
 }
 
+/** Keep the next D-pad target near the viewport without measuring every section on entry. */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+internal fun rememberDetailListState() = androidx.compose.foundation.lazy.rememberLazyListState(
+    cacheWindow = androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow(ahead = 220.dp, behind = 140.dp),
+)
+
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+internal fun DetailViewport(scroll: LazyListState, modifier: Modifier, content: LazyListScope.() -> Unit) {
+    CompositionLocalProvider(LocalBringIntoViewSpec provides detailPageScrollSpec) {
+        LazyColumn(modifier, state = scroll, content = content)
+    }
+}
+
+/** Header is item zero; each subsequent navigable item follows Accordion.order. */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+internal fun LazyListScope.detailItem(key: String, content: @Composable () -> Unit) {
+    item(key = key, contentType = key) {
+        CompositionLocalProvider(LocalBringIntoViewSpec provides defaultScrollSpec) { Column(Modifier.fillMaxWidth()) { content() } }
+    }
+}
+
 /** A block that never collapses (剧集, 演职人员, 为你推荐). */
 @Composable
 fun DetailBlock(accordion: Accordion, key: String, content: @Composable () -> Unit) {
-    BlockFrame(accordion, key, animateHeight = false) { content() }
+    BlockFrame(accordion, key) { content() }
 }
 
 /**
  * A collapsible block: [content] when expanded, else the `mini` bar (88 high, radius 24, 4 % white):
- * the block name (22/700, 150 wide), a one-line [summary] and the [count]. Both are composed and
- * measured all the time, so switching only changes which is placed, the wrapper's height and the
- * layers' alpha; nothing is laid out for the first time in the middle of a transition.
+ * the block name (22/700, 150 wide), a one-line [summary] and the [count]. A mounted neighbour keeps its prepared controls outside the panel.
  */
 @Composable
 fun CollapsibleSection(
@@ -328,77 +482,94 @@ fun CollapsibleSection(
     content: @Composable () -> Unit,
 ) {
     val expanded = accordion.isExpanded(key)
-    val revealState = animateFloatAsState(if (expanded) 1f else 0f, tween(TRANSITION_MS, easing = FastOutSlowInEasing), label = "section-reveal")
-    // Placement changes only when a layer appears or disappears, not on every animation frame (R4).
-    val showMini by remember(expanded) { derivedStateOf { !expanded || revealState.value < 1f } }
-    val showFull by remember(expanded) { derivedStateOf { expanded || revealState.value > 0f } }
+    val adjacent by remember(accordion, key) {
+        derivedStateOf {
+            val index = accordion.order.indexOf(key)
+            val activeIndex = accordion.order.indexOf(accordion.active)
+            index >= 0 && activeIndex >= 0 && kotlin.math.abs(index - activeIndex) <= 1
+        }
+    }
+    var prepared by remember { mutableStateOf(false) }
+    LaunchedEffect(adjacent) {
+        if (adjacent) {
+            withFrameNanos { }
+            snapshotFlow { accordion.scroll?.isScrollInProgress != true }.first { it }
+            prepared = true
+        } else prepared = false
+    }
+    val section = remember(accordion, key) {
+        SectionFocus(
+            rememberedRequester = { id -> accordion.rememberedRequester(key, id) },
+            step = { delta -> accordion.step(key, delta) },
+            recordFocus = { id, requester -> accordion.recordFocus(key, id, requester) },
+        )
+    }
     BlockFrame(accordion, key) {
-        Layout(content = {
-            // A layer of its own only while fading: at rest the section draws straight into the page.
-            Box(Modifier.graphicsLayer { val r = revealState.value; compositingStrategy = fading(r); alpha = 1f - r }) { MiniBar(title, count, barHeight, summary) }
-            Box(Modifier.graphicsLayer { val r = revealState.value; compositingStrategy = fading(r); alpha = r; translationY = (1f - r) * 12.dp.toPx() }) { content() }
+        // The child receives its final constraints and focus on the first placement. Only
+        // the space the section occupies in the scrolling column follows the transition.
+        Layout(modifier = Modifier.animateContentSize(tween(TRANSITION_MS, easing = FastOutSlowInEasing)), content = {
+            MiniBar(title, count, barHeight, summary)
+            if (expanded || adjacent && prepared) {
+                CompositionLocalProvider(LocalSectionFocus provides section) {
+                    Box(Modifier
+                        .focusProperties {
+                            onEnter = {
+                                if (!accordion.isExpanded(key) && accordion.handoff != key) cancelFocusChange()
+                            }
+                        }
+                        .focusGroup()
+                        .then(if (expanded) Modifier else Modifier.clearAndSetSemantics { })
+                        .onGloballyPositioned { if (expanded) accordion.expandedLayout(key) }) { content() }
+                }
+            }
         }) { children, constraints ->
-            val mini = children[0].measure(constraints)
-            val full = children[1].measure(constraints)
-            val visible = if (expanded) full else mini
-            layout(visible.width, visible.height) {
-                if (showMini) mini.placeRelative(0, 0)
-                if (showFull) full.placeRelative(0, 0)
+            val summaryBar = children.first().measure(constraints)
+            val body = children.getOrNull(1)?.measure(constraints)
+            val shown = if (expanded && body != null) body else summaryBar
+            layout(shown.width, shown.height) {
+                if (!expanded) summaryBar.placeRelative(0, 0)
+                // Keep the adjacent lazy rows placed so a reversal reuses their RenderNodes.
+                // Park outside the clipped viewport, with no visible or accessible hit target.
+                body?.placeRelativeWithLayer(0, if (expanded) 0 else -body.height) {
+                    alpha = if (expanded) 1f else 0f
+                }
             }
         }
     }
 }
 
-/**
- * What a collapsible section's hidden full layer shows (performance plan, Z9X 8K 2026-11-05): while
- * the section is collapsed it follows [value] only once [value] has held still for [quietMs] and no
- * remote key came in meanwhile, so moving along the episode row or another server's version answer
- * does not recompose and measure dozens of hidden version cards and track chips every time; while
- * [live] (expanded) it is [value] itself. The mini bar's summary keeps reading the live value.
- */
+/** Known vertical edges of a card's list can hand off without a spatial search of other cards. */
 @Composable
-fun <T> rememberSettled(value: T, live: Boolean, quietMs: Long = 700): T {
-    var settled by remember { mutableStateOf(value) }
-    androidx.compose.runtime.LaunchedEffect(value, live) {
-        if (!live) {
-            kotlinx.coroutines.delay(quietMs)
-            while (android.os.SystemClock.uptimeMillis() - app.zmby.ui.RemoteInput.lastKeyAt < quietMs) kotlinx.coroutines.delay(quietMs / 2)
+internal fun Modifier.sectionEdge(up: Boolean = false, down: Boolean = false): Modifier {
+    val section = LocalSectionFocus.current ?: return this
+    if (!up && !down) return this
+    return onKeyEvent { event ->
+        event.type == KeyEventType.KeyDown && when (event.key) {
+            Key.DirectionUp -> up && section.step(-1)
+            Key.DirectionDown -> down && section.step(1)
+            else -> false
         }
-        settled = value
     }
-    return if (live) value else settled
-}
-
-/** Offscreen while the crossfade runs (alpha on a whole subtree), the default otherwise. */
-private fun fading(reveal: Float) = if (reveal > 0f && reveal < 1f) CompositingStrategy.Offscreen else CompositingStrategy.Auto
-
-/**
- * [content] from the frame after the page's first one (performance plan R4): blocks below the fold
- * (演职人员, 为你推荐) do not add to the frame that opens a detail page. Their block frame, with its
- * focus anchor and position, is there from the start.
- */
-@Composable
-fun AfterFirstFrame(content: @Composable () -> Unit) {
-    var ready by remember { mutableStateOf(false) }
-    androidx.compose.runtime.LaunchedEffect(Unit) { androidx.compose.runtime.withFrameNanos { }; ready = true }
-    if (ready) content()
 }
 
 /** Focus and key handling shared by all blocks. */
 @Composable
-private fun BlockFrame(accordion: Accordion, key: String, animateHeight: Boolean = true, content: @Composable () -> Unit) {
+private fun BlockFrame(accordion: Accordion, key: String, content: @Composable () -> Unit) {
+    val view = LocalView.current
+    var anchorFocused by remember { mutableStateOf(false) }
     val memory = LocalNavEntry.current?.focus
     val focusManager = LocalFocusManager.current
-    Column(
+    Box(
         Modifier
             .fillMaxWidth()
-            // Only the wrapper's height animates; the children keep their final constraints. The
-            // animation clips to the wrapper, so blocks that never collapse go without it and their
-            // focused cards keep the full scaled outline and shadow.
-            .then(if (animateHeight) Modifier.animateContentSize(tween(TRANSITION_MS, easing = FastOutSlowInEasing), alignment = Alignment.TopStart) else Modifier)
             .onGloballyPositioned { accordion.noteLayout(key, it) }
-            .onFocusChanged { if (it.hasFocus) accordion.gainedFocus(key) }
+            .onFocusChanged { accordion.blockFocus(key, it.hasFocus) }
             .onPreviewKeyEvent { e ->
+                val destination = accordion.handoff
+                if (destination != null && destination != key && e.type == KeyEventType.KeyDown && e.nativeKeyEvent.repeatCount == 0) {
+                    if (e.key == Key.DirectionUp) return@onPreviewKeyEvent accordion.step(destination, -1)
+                    if (e.key == Key.DirectionDown) return@onPreviewKeyEvent accordion.step(destination, 1)
+                }
                 if (e.type == KeyEventType.KeyDown) accordion.noteFocus(key)
                 accordion.sectionShortcut(
                     key, e.key == Key.DirectionDown, e.key == Key.DirectionUp,
@@ -407,14 +578,22 @@ private fun BlockFrame(accordion: Accordion, key: String, animateHeight: Boolean
                 ) { delta -> accordion.step(key, delta) }
             }
             .onKeyEvent { e ->
+                if (e.type != KeyEventType.KeyDown) return@onKeyEvent false
+                if (accordion.deferHorizontal(key, e.key)) return@onKeyEvent true
                 val delta = when (e.key) {
                     Key.DirectionDown -> 1
                     Key.DirectionUp -> -1
                     else -> 0
                 }
-                if (delta == 0 || e.type != KeyEventType.KeyDown) return@onKeyEvent false
+                if (delta == 0) return@onKeyEvent false
                 // Still parked on the anchor: the press goes on to the next block right away.
                 if (accordion.handoff == key) { accordion.step(key, delta); return@onKeyEvent true }
+                // Cast and recommendations each have one horizontal row; a vertical geometry
+                // search would only inspect lazy children before discovering this same edge.
+                if (key == SECTION_CAST || key == SECTION_RECS) {
+                    accordion.step(key, delta)
+                    return@onKeyEvent true
+                }
                 // Inside the block first; at its edge, the next block (the search cannot leave the block).
                 val before = memory?.lastKey
                 val moved = focusManager.moveFocus(if (delta > 0) FocusDirection.Down else FocusDirection.Up)
@@ -432,10 +611,26 @@ private fun BlockFrame(accordion: Accordion, key: String, animateHeight: Boolean
     ) {
         // Programmatic transfer target only: no extra stop during normal directional navigation.
         Box(Modifier.width(1.dp).height(0.dp)
+            .onFocusChanged { anchorFocused = it.isFocused }
             .focusRequester(accordion.anchor(key))
             .focusProperties { canFocus = accordion.handoff == key }
             .focusable())
-        content()
+        Column(Modifier.fillMaxWidth()) { content() }
+        Box(Modifier.matchParentSize().graphicsLayer {}
+            .drawWithCache {
+                val width = 3.dp.toPx()
+                val inset = 80.dp.toPx()
+                val top = 8.dp.toPx()
+                val bounds = Size((size.width - inset * 2).coerceAtLeast(0f), (size.height - top * 2).coerceAtLeast(0f))
+                val corner = CornerRadius(22.dp.toPx())
+                val stroke = Stroke(width)
+                onDrawBehind {
+                    if (anchorFocused || accordion.handoff == key) {
+                        drawRoundRect(Z.focusFill, Offset(inset, top), bounds, corner, style = stroke)
+                        accordion.drewOutline(key, view)
+                    }
+                }
+            })
     }
 }
 

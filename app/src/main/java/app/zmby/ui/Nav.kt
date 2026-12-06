@@ -29,10 +29,10 @@ import app.zmby.zmby
 sealed interface Route {
     data object Home : Route
     /** Every item route names its server: the same id elsewhere can be a different film. */
-    data class Detail(val server: String, val itemId: String, val resourceOnly: Boolean = false) : Route
+    data class Detail(val server: String, val itemId: String, val resourceOnly: Boolean = false, val seed: BaseItemDto? = null) : Route
     /** A series; with [episodeId], opened on that episode's season with the episode focused. */
-    data class Series(val server: String, val seriesId: String, val episodeId: String? = null) : Route
-    data class Catalog(val ref: app.zmby.catalog.CatalogId, val fallbackServer: String? = null, val fallbackId: String? = null) : Route
+    data class Series(val server: String, val seriesId: String, val episodeId: String? = null, val seed: BaseItemDto? = null) : Route
+    data class Catalog(val ref: app.zmby.catalog.CatalogId, val fallbackServer: String? = null, val fallbackId: String? = null, val seed: BaseItemDto? = null) : Route
     data class CatalogPerson(val source: String, val id: String) : Route
     data object Search : Route
     data object Servers : Route
@@ -70,15 +70,15 @@ interface Nav {
 fun Nav.open(ref: ServerItem) {
     val item = ref.item
     if (ref.server == "catalog") {
-        app.zmby.catalog.CatalogId.fromItemId(item.id)?.let { go(Route.Catalog(it)) }
+        app.zmby.catalog.CatalogId.fromItemId(item.id)?.let { go(Route.Catalog(it, seed = item)) }
         return
     }
     when (item.type) {
-        "Series" -> go(Route.Series(ref.server, item.id))
+        "Series" -> go(Route.Series(ref.server, item.id, seed = item))
         "Season" -> item.seriesId?.let { go(Route.Series(ref.server, it)) }
         "BoxSet" -> go(Route.Collection(ref.server, item.id))
-        "Episode" -> item.seriesId?.let { go(Route.Series(ref.server, it, episodeId = item.id)) } ?: go(Route.Detail(ref.server, item.id))
-        else -> go(Route.Detail(ref.server, item.id))
+        "Episode" -> item.seriesId?.let { go(Route.Series(ref.server, it, episodeId = item.id)) } ?: go(Route.Detail(ref.server, item.id, seed = item))
+        else -> go(Route.Detail(ref.server, item.id, seed = item))
     }
 }
 

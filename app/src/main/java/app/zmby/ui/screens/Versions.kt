@@ -495,6 +495,7 @@ internal fun ServerVersionCard(
                     items(group.versions, key = { it.key }, contentType = { "version" }) { v ->
                         VersionTile(
                             v, marks(v), discFormat(v.source) ?: knownDiscs[v.key], isSelected(v), isDefault(v),
+                            lastInCard = v.key == group.versions.last().key,
                             entry = entry?.invoke(v), onFocus = { onFocusVersion(v) },
                             onClick = { if (isSelected(v)) onPlay(v, false) else onSelect(v) },
                             onMenu = { onPlay(v, true) },
@@ -510,7 +511,7 @@ internal fun ServerVersionCard(
 /** Keep the primary focus node when a selected version opens its playback actions, including after a probe. */
 @Composable
 private fun VersionTile(
-    v: Version, mark: VersionMarks, disc: DiscFormat?, selected: Boolean, isDefault: Boolean,
+    v: Version, mark: VersionMarks, disc: DiscFormat?, selected: Boolean, isDefault: Boolean, lastInCard: Boolean,
     entry: FocusRequester?, onFocus: () -> Unit, onClick: () -> Unit, onMenu: () -> Unit,
 ) {
     val expanded = selected && disc.supportsBluRayMenu()
@@ -520,7 +521,7 @@ private fun VersionTile(
         .background(Z.tile, shape)
         .border(2.dp, Color.White.copy(alpha = 0.7f), shape)
         .padding(horizontal = 6.dp, vertical = 4.dp) else Modifier
-    Column(Modifier.fillMaxWidth().then(frame)) {
+    Column(Modifier.fillMaxWidth().then(frame).sectionEdge(down = lastInCard)) {
         if (expanded) {
             VersionMetadata(v, mark, disc, isDefault, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp))
             Spacer(Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = 0.15f)))
@@ -534,7 +535,7 @@ private fun VersionTile(
                 dimmed = !expanded && mark.belowResolution, radius = if (expanded) 9.dp else 18.dp,
                 padding = if (expanded) PaddingValues(0.dp) else PaddingValues(horizontal = 18.dp, vertical = 14.dp),
                 label = if (expanded) "$versionLabel 播放正片" else versionLabel,
-                focusKey = "version:${v.key}", onFocus = onFocus, animateFocus = true,
+                focusKey = "version:${v.key}", onFocus = onFocus,
             ) {
                 if (expanded) DiscActionLabel(Glyph.Play, "播放正片")
                 else VersionMetadata(v, mark, disc, isDefault, Modifier.weight(1f))
@@ -544,7 +545,7 @@ private fun VersionTile(
                 SelectableRow(
                     onClick = onMenu, modifier = Modifier.weight(1f), showCheck = false, radius = 9.dp,
                     padding = PaddingValues(0.dp), label = "$versionLabel 蓝光导航",
-                    focusKey = "version-menu:${v.key}", onFocus = onFocus, animateFocus = true,
+                    focusKey = "version-menu:${v.key}", onFocus = onFocus,
                 ) { DiscActionLabel(Glyph.Disc, "蓝光导航") }
             }
         }
@@ -736,14 +737,14 @@ private fun androidx.compose.foundation.layout.ColumnScope.TrackList(
                     val stacked = twoLine || r.tag?.contains(" · ") == true || !usable
                     SelectableRow(
                         { if (usable) onPick(r) },
-                        modifier = if (r == rows.getOrNull(entryIndex) && entry != null) Modifier.focusRequester(entry) else Modifier,
+                        modifier = Modifier.sectionEdge(up = r == rows.first(), down = r == rows.last())
+                            .then(if (r == rows.getOrNull(entryIndex) && entry != null) Modifier.focusRequester(entry) else Modifier),
                         onFocus = { lastFocused.value = r.embyIndex },
                         selected = r.embyIndex == selected,
                         dimmed = !usable,
                         padding = PaddingValues(horizontal = 16.dp, vertical = if (stacked) 12.dp else 10.dp),
                         label = "$title ${r.number} ${r.language}",
                         focusKey = "$keyPrefix:${r.embyIndex}",
-                        animateFocus = true,
                     ) {
                         val tag = if (usable) r.tag else listOfNotNull(r.tag, "此格式暂不支持").joinToString(" · ")
                         val format = listOfNotNull(r.format.ifEmpty { null }, tag).joinToString(" · ")

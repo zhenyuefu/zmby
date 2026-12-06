@@ -101,13 +101,14 @@ private class AppSeriesSource(private val app: ZmbyApp, private val resources: C
  * off the main thread and survive the page's recompositions.
  */
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-internal class SeriesViewModel(private val app: ZmbyApp, server: String, seriesId: String, episodeId: String?, provider: CatalogId?) :
-    DetailViewModel(app, server, seriesId, provider) {
+internal class SeriesViewModel(private val app: ZmbyApp, server: String, seriesId: String, episodeId: String?, provider: CatalogId?, seed: BaseItemDto?) :
+    DetailViewModel(app, server, seriesId, provider, seed = seed) {
     private val resourceLookup = CatalogResources(app.library, app.fanOut)
 
     /** [canonical] when its episode directory can be listed ([catalogDirectory]); drives the episodes and versions. */
-    val directoryWork: StateFlow<CatalogWork?> = combine(canonical, app.settings.tmdbToken.flow) { work, _ -> catalogDirectory(work, app.catalog.configured) }
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    val directoryWork: StateFlow<CatalogWork?> = combine(canonical, app.settings.tmdbToken.flow) { work, _ -> catalogDirectory(work, app.catalog.configured)?.copy(
+            poster = null, backdrop = null, logo = null, preferredLogo = null, cast = emptyList()) }
+        .flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     /** 资源聚合 servers plus the page's own. */
     val targets: StateFlow<List<String>> = combine(app.registry.lineup, app.sources.rows) { _, _ ->
@@ -118,6 +119,8 @@ internal class SeriesViewModel(private val app: ZmbyApp, server: String, seriesI
 
     val pipeline = SeriesPipeline(viewModelScope, server, seriesId, episodeId, AppSeriesSource(app, resourceLookup),
         directoryWork, lookup, fallback, targets, app.recentProgress)
+
+    val presentation = presentation(pipeline.seriesCopies)
 
     /** The episode the page is on: the one focus rested on, else the season's first. */
     private val shown: Flow<EpisodeRow?> = combine(pipeline.state, pipeline.currentKey) { d, key -> d.episodes.firstOrNull { it.key == key } ?: d.episodes.firstOrNull() }

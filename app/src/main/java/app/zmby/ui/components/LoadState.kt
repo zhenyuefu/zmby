@@ -24,10 +24,13 @@ import app.zmby.ui.theme.Z
  * where the remote can only go back. [onServers] adds 「服务器状态」 when the cause may be the server.
  */
 @Composable
-fun LoadState(message: String?, onRetry: () -> Unit, modifier: Modifier = Modifier, title: String? = null, onServers: (() -> Unit)? = null) {
+fun LoadState(message: String?, onRetry: () -> Unit, modifier: Modifier = Modifier, title: String? = null, onServers: (() -> Unit)? = null, onBackWhileLoading: (() -> Unit)? = null) {
     Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         if (message == null) {
-            Text("正在加载…", fontSize = 24.sp, color = Z.textSecondary)
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(28.dp)) {
+                Text("正在加载…", fontSize = 24.sp, color = Z.textSecondary)
+                if (onBackWhileLoading != null) GlassButton("返回", onBackWhileLoading, Modifier.focusRequester(rememberInitialFocus(Unit)))
+            }
             return@Box
         }
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(28.dp)) {

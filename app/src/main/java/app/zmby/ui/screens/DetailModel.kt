@@ -19,6 +19,7 @@ import app.zmby.store.CachedDetail
 import app.zmby.ui.userMessage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -36,12 +37,15 @@ import kotlinx.coroutines.launch
 
 /**
  * One item's details, local first (local-data spec): the cached item and the last version cards
- * show at once; [refresh] loads canonical TMDB / Bangumi metadata, falling back to this one server's
- * item. Server copies are never merged across servers.
+ * show at once. [refresh] updates the server copy and resolves catalogue supplements independently.
+ * Playable copies retain their server identity.
  */
-open class DetailViewModel(private val app: ZmbyApp, val server: String, val itemId: String, private val provider: app.zmby.catalog.CatalogId? = null, private val resourceOnly: Boolean = false) : ViewModel() {
+open class DetailViewModel(private val app: ZmbyApp, val server: String, val itemId: String, private val provider: app.zmby.catalog.CatalogId? = null, private val resourceOnly: Boolean = false, seed: app.zmby.emby.BaseItemDto? = null) : ViewModel() {
+    private val entry = seed?.takeIf { it.id == itemId && server != "catalog" }?.let {
+        CachedDetail(ServerItem(server, it), false, Keys.work(server, it))
+    }
     val detail: StateFlow<CachedDetail?> = app.store.detailFlow(server, itemId)
-        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
+        .map { it ?: entry }.stateIn(viewModelScope, SharingStarted.Eagerly, entry)
 
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
@@ -49,6 +53,8 @@ open class DetailViewModel(private val app: ZmbyApp, val server: String, val ite
     /** Version cards from the last visit, by server, until this visit's lookup answers. */
     private val _cachedVersions = MutableStateFlow<Map<String, ServerVersions.Found>>(emptyMap())
     val cachedVersions: StateFlow<Map<String, ServerVersions.Found>> = _cachedVersions.asStateFlow()
+
+    private val _preferredLogo = MutableStateFlow<String?>(null)
 
     private val _lookup = MutableStateFlow<app.zmby.catalog.CatalogWork?>(null)
     val lookup: StateFlow<app.zmby.catalog.CatalogWork?> = _lookup.asStateFlow()
@@ -58,8 +64,9 @@ open class DetailViewModel(private val app: ZmbyApp, val server: String, val ite
     val fallbackReady: StateFlow<Boolean> = _fallbackReady.asStateFlow()
     var catalogLanguageKey: List<String> = emptyList()
         private set
-    private val generation = java.util.concurrent.atomic.AtomicInteger()
+    private var generation = 0
     private var refreshing: Job? = null
+    private var loadingServer: kotlinx.coroutines.Deferred<app.zmby.emby.BaseItemDto>? = null
 
     /** The catalogue work, only while it is in the current metadata languages. */
     val canonical: StateFlow<app.zmby.catalog.CatalogWork?> = kotlinx.coroutines.flow.combine(catalog, app.settings.metadataLanguage.flow, app.settings.posterLanguage.flow,
@@ -132,6 +139,11 @@ open class DetailViewModel(private val app: ZmbyApp, val server: String, val ite
         .flowOn(Dispatchers.IO)
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
+    val metadataCatalogs = app.sources.rows.map {
+        app.sources.metadata().filter { source -> source.catalog && source.enabled }.map { source -> source.key }.toSet()
+    }.distinctUntilChanged().flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly,
+        app.sources.metadata().filter { it.catalog && it.enabled }.map { it.key }.toSet())
+
     private fun languageKey() = listOf(app.settings.metadataLanguage.value, app.settings.posterLanguage.value, app.settings.logoLanguage.value, app.settings.tmdbToken.value)
 
     init {
@@ -179,35 +191,50 @@ open class DetailViewModel(private val app: ZmbyApp, val server: String, val ite
      */
     fun refresh(replace: Boolean = false, force: Boolean = false) {
         if (refreshing?.isActive == true) { if (!replace) return else refreshing?.cancel() }
-        val ticket = generation.incrementAndGet()
+        val ticket = ++generation
         val languageKey = languageKey()
-        if(catalogLanguageKey != languageKey) { _catalog.value = null; _fallbackReady.value = false }
+        val enabledCatalogs = metadataCatalogs.value
+        if (catalogLanguageKey != languageKey || server != "catalog" && _catalog.value?.ref?.source !in enabledCatalogs) { _catalog.value = null; _preferredLogo.value = null; _fallbackReady.value = false }
+        fun publishCurrent(update: () -> Unit) {
+            viewModelScope.launch(Dispatchers.Main.immediate) { if (generation == ticket) update() }
+        }
+        val serverLoad = if (server == "catalog") null else loadingServer?.takeIf { it.isActive } ?: viewModelScope.async(Dispatchers.IO) {
+            val stored = app.store.detail(server, itemId)?.item
+            if (!force && stored != null && app.library.detailFresh(server, itemId)) stored
+            else app.library.item(server, itemId).also { app.store.putDetail(server, it); app.library.markDetailFresh(server, itemId) }
+        }.also { loadingServer = it }
         refreshing = viewModelScope.launch(Dispatchers.IO) {
             val loader = DetailMetadataLoader(
-                seed = { if (server == "catalog") null else app.store.detail(server, itemId)?.item },
-                identity = { app.library.providerIdsOf(server, itemId)?.also { app.store.putItems(server,listOf(it)) } },
-                serverDetail = {
-                    // Fresh only after a full fetch here (putDetail below), so the stored copy is the full item.
-                    val stored = app.store.detail(server, itemId)?.item
-                    if (!force && stored != null && app.library.detailFresh(server, itemId)) stored
-                    else app.library.item(server, itemId).also { app.store.putDetail(server, it); app.library.markDetailFresh(server, itemId) }
-                },
+                seed = { detail.value?.ref?.item ?: app.store.detail(server, itemId)?.item },
+                serverDetail = { requireNotNull(serverLoad).await() },
                 resolve = { if (resourceOnly || it.type !in setOf("Movie", "Series")) null else app.catalog.resolve(it) },
                 cached = app.catalog::cached,
-                fetch = app.catalog::work,
+                enabled = { id -> server == "catalog" || id.source in enabledCatalogs },
+                fetch = { id, onBody ->
+                    app.catalog.detailWork(id, onBody) { logo -> publishCurrent { _preferredLogo.value = logo } }
+                },
             )
-            try {
-                loader.load(provider, server != "catalog", resourceOnly) { result ->
-                    if(generation.get() != ticket) return@load
+            loader.load(provider, server != "catalog", resourceOnly) { result ->
+                publishCurrent {
                     result.identity?.let { _lookup.value = it }
                     result.work?.let { catalogLanguageKey = languageKey; _catalog.value = it }
                     _fallbackReady.value = result.fallbackReady
                     _error.value = result.error
                 }
-            } catch (e: CancellationException) { throw e }
-
+            }
         }
     }
+
+    internal fun presentation(copies: kotlinx.coroutines.flow.Flow<List<ServerItem>>) = kotlinx.coroutines.flow.combine(
+        kotlinx.coroutines.flow.combine(detail, copies) { d, others -> (listOfNotNull(d?.ref) + others).distinctBy { it.key } },
+        kotlinx.coroutines.flow.combine(canonical, companion, ::catalogsOf),
+        kotlinx.coroutines.flow.combine(app.sources.rows, app.registry.lineup) { _, _ -> app.sources.metadata() },
+        _preferredLogo,
+    ) { refs, catalogs, order, logo ->
+        val display = MetadataMerge.display(order, catalogs, if (server == "catalog") emptyList() else refs, app::display)
+        DetailPresentation(if (logo != null && order.any { it.enabled && it.key == "tmdb" }) display.copy(preferredLogo = logo) else display,
+            MetadataMerge.cast(order, catalogs, refs))
+    }.distinctUntilChanged().flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     companion object {
         /** A detail page's trailer is looked up this long after its IMDb ID is known. */
@@ -238,6 +265,8 @@ open class DetailViewModel(private val app: ZmbyApp, val server: String, val ite
     }
 }
 
+internal data class DetailPresentation(val display: DetailDisplay, val cast: MetadataMerge.Cast)
+
 /** [work] is the other catalogue's entry for the catalogue work keyed [primary]. */
 data class CompanionWork(val primary: String, val work: app.zmby.catalog.CatalogWork)
 
@@ -252,6 +281,7 @@ data class DetailDisplay(
     val ratingTmdb: Boolean,
     val backdrop: String?,
     val logo: String?,
+    val preferredLogo: String? = null,
 )
 
 fun ZmbyApp.display(ref: ServerItem): DetailDisplay {
@@ -278,8 +308,8 @@ fun app.zmby.catalog.CatalogWork.display() = DetailDisplay(title, overview, genr
  * and their merged progress through a [VersionPresenter] (performance plan R4), so servers answering
  * recompose only the sections that show versions, not the page.
  */
-internal class MovieDetailViewModel(private val app: ZmbyApp, server: String, itemId: String, provider: app.zmby.catalog.CatalogId?, resourceOnly: Boolean) :
-    DetailViewModel(app, server, itemId, provider, resourceOnly) {
+internal class MovieDetailViewModel(private val app: ZmbyApp, server: String, itemId: String, provider: app.zmby.catalog.CatalogId?, resourceOnly: Boolean, seed: app.zmby.emby.BaseItemDto?) :
+    DetailViewModel(app, server, itemId, provider, resourceOnly, seed) {
     val tick = MutableStateFlow(0)
 
     private val queries = kotlinx.coroutines.flow.combine(canonical, lookup, detail, kotlinx.coroutines.flow.combine(cachedVersions, fallbackReady) { c, f -> c to f }, tick) { canonical, lookup, cached, (cards, serverOnly), t ->
@@ -305,14 +335,16 @@ internal class MovieDetailViewModel(private val app: ZmbyApp, server: String, it
     val versionsShown: StateFlow<Boolean> get() = presenter.anything
     val instances: StateFlow<List<ServerItem>> get() = presenter.instances
 
+    val presentation = presentation(instances)
+
     private val collectionCopies = kotlinx.coroutines.flow.combine(detail, presenter.view) { cached, view ->
         (listOfNotNull(cached?.ref) + view.versions.copies).filter { it.server != "catalog" && it.item.type == "Movie" }.distinctBy { it.key }
     }.distinctUntilChanged { a, b -> a.map { it.key to it.item.providerIds } == b.map { it.key to it.item.providerIds } }
         .flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(), emptyList())
 
     val collections = MovieCollectionDirectory(app).collections(server, collectionCopies,
-        kotlinx.coroutines.flow.combine(canonical, companion) { work, other ->
-            listOfNotNull(work, other?.takeIf { it.primary == work?.ref?.key }?.work).firstOrNull { it.ref.source == "tmdb" && it.ref.kind == "movie" }
+        kotlinx.coroutines.flow.combine(canonical, companion, metadataCatalogs) { work, other, enabled ->
+            listOfNotNull(work, other?.takeIf { it.primary == work?.ref?.key }?.work).firstOrNull { it.ref.source == "tmdb" && it.ref.kind == "movie" && (server == "catalog" || "tmdb" in enabled) }
         }).stateIn(viewModelScope, SharingStarted.WhileSubscribed(1_500), emptyList())
 
     init {

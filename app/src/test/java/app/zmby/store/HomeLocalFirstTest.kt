@@ -6,6 +6,8 @@ import androidx.test.core.app.ApplicationProvider
 import app.zmby.SessionStore
 import app.zmby.aggregate.FanOut
 import app.zmby.aggregate.HomeFeed
+import app.zmby.aggregate.HomeWatchingPreview
+import app.zmby.aggregate.WatchAccount
 import app.zmby.aggregate.HomeServers
 import app.zmby.aggregate.WatchingFeed
 import app.zmby.data.Library
@@ -96,6 +98,30 @@ class HomeLocalFirstTest {
         assertEquals(0, server.requestCount)
         store.recordStop(ref, progress.copy(played = true, playbackPositionTicks = 0), at + 1)
         assertEquals(emptyList<app.zmby.aggregate.WatchCard>(), home.rows(servers).first().watching)
+    }
+
+    @Test fun cachedParentsMergeLocalStopsAndPreviewSurvivesRestartWithinAccountScope() = runBlocking {
+        val (home, _) = feed()
+        val store = LocalStore(db, kotlinx.serialization.json.Json { ignoreUnknownKeys = true }) { now }
+        val accounts = listOf(WatchAccount("s1", "u1", "one"), WatchAccount("s2", "u2", "two"))
+        accounts.forEachIndexed { index, account ->
+            val parent = app.zmby.emby.BaseItemDto(id = "p$index", type = "Series", providerIds = mapOf("Tmdb" to "42"))
+            val ep = app.zmby.emby.BaseItemDto(id = "e$index", type = "Episode", seriesId = parent.id, parentIndexNumber = 1, indexNumber = index + 1)
+            store.putItems(account.server, listOf(parent))
+            store.recordStop(app.zmby.data.ServerItem(account.server, ep), app.zmby.emby.UserItemData(playbackPositionTicks = 100_000L), now + index)
+        }
+        val cards = home.watching.cards(accounts.map { it.server }, mapOf("s1" to 0, "s2" to 1)).first()
+        assertEquals("s2:e1", cards.single().target?.key)
+        val preview = HomeWatchingPreview(accounts, true, cards)
+        preview.save(db.repoCache())
+        assertEquals(preview, HomeWatchingPreview.read(db.repoCache(), accounts, true))
+        assertEquals(null, HomeWatchingPreview.read(db.repoCache(), accounts.reversed(), true))
+        assertEquals(null, HomeWatchingPreview.read(db.repoCache(), accounts, false))
+        val changed = listOf(accounts.first().copy(user = "other"), accounts.last())
+        assertEquals(null, HomeWatchingPreview.read(db.repoCache(), changed, true))
+        store.deleteServer("s1")
+        assertEquals(null, HomeWatchingPreview.read(db.repoCache(), accounts, true))
+        assertEquals(0, server.requestCount)
     }
 
     @Before fun start() {

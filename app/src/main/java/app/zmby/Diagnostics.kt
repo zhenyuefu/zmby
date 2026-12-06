@@ -1,5 +1,6 @@
 package app.zmby
 
+import kotlinx.coroutines.flow.first
 import android.app.Activity
 import android.app.Application
 import android.content.pm.ApplicationInfo
@@ -82,6 +83,45 @@ object Diagnostics {
         if (recompositions.isEmpty()) return ""
         val counts = recompositions.keys.toList().mapNotNull { k -> recompositions.remove(k)?.get()?.takeIf { it > 0 }?.let { k to it } }
         return counts.sortedByDescending { it.second }.joinToString(" ") { "${it.first}=${it.second}" }
+    }
+
+    private var directionAt = 0L
+    internal var pendingFeedbackAt = 0L
+        private set
+
+    /** Pair a D-pad move with the next focus transfer, once per key. */
+    fun keyDown(event: android.view.KeyEvent) {
+        if (!enabled) return
+        directionAt = when (event.keyCode) {
+            android.view.KeyEvent.KEYCODE_DPAD_UP, android.view.KeyEvent.KEYCODE_DPAD_DOWN,
+            android.view.KeyEvent.KEYCODE_DPAD_LEFT, android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> event.eventTime
+            else -> 0L
+        }
+        pendingFeedbackAt = directionAt
+    }
+
+    fun focusGained(view: android.view.View) {
+        val at = directionAt
+        directionAt = 0L
+        traceFeedback(view, at, control = true)
+    }
+
+    /** Called only after a visible pending section has drawn its focus outline. */
+    internal fun sectionCueDrawn(view: android.view.View, at: Long) {
+        if (at == pendingFeedbackAt) traceFeedback(view, at, control = false)
+    }
+
+    private fun traceFeedback(view: android.view.View, at: Long, control: Boolean) {
+        if (!enabled || at == 0L || android.os.Build.VERSION.SDK_INT < 29 || !view.isHardwareAccelerated) return
+        val elapsedAtEvent = android.os.SystemClock.uptimeMillis() - at
+        if (elapsedAtEvent > 1000) return
+        val first = pendingFeedbackAt == at
+        if (first) pendingFeedbackAt = 0L
+        view.viewTreeObserver.registerFrameCommitCallback {
+            val elapsed = android.os.SystemClock.uptimeMillis() - at
+            if (control) ZLog.d(TAG, "focus frame committed $elapsed ms after key, focus acquired $elapsedAtEvent ms after key")
+            if (first) ZLog.d(TAG, "first feedback committed $elapsed ms after key via ${if (control) "control" else "section"}")
+        }
     }
 
     /** Time of the last back press, for the back-to-home timing (R0 ③). */
@@ -194,4 +234,15 @@ object Diagnostics {
 @Suppress("NOTHING_TO_INLINE")
 inline fun TraceRecomposition(block: String) {
     if (Diagnostics.enabled) SideEffect { Diagnostics.recomposed(block) }
+}
+
+/** Elapsed since this detail screen entered composition, sampled once when a section is applied. */
+@Composable
+internal fun TraceDetailReady(screen: String, startedAt: Long, stage: String, ready: Boolean) {
+    if (!Diagnostics.enabled) return
+    val latest = androidx.compose.runtime.rememberUpdatedState(ready)
+    androidx.compose.runtime.LaunchedEffect(startedAt, stage) {
+        androidx.compose.runtime.snapshotFlow { latest.value }.first { it }
+        ZLog.d("Perf", "$screen ready $stage ${android.os.SystemClock.uptimeMillis() - startedAt} ms after entry")
+    }
 }

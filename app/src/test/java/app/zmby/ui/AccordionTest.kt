@@ -1,8 +1,11 @@
 package app.zmby.ui
 
+import androidx.compose.ui.focus.FocusRequester
 import app.zmby.ui.screens.Accordion
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -47,7 +50,7 @@ class AccordionTest {
         assertTrue(accordion.isExpanded("episodes"))
         assertFalse(accordion.isExpanded("versions"))
         assertFalse(accordion.isExpanded("tracks"))
-        accordion.gainedFocus("tracks")
+        accordion.blockFocus("tracks", true)
         assertTrue(accordion.isExpanded("tracks"))
         assertFalse(accordion.isExpanded("versions"))
         // 剧集, 演职人员 and 为你推荐 never collapse, whichever block has focus.
@@ -87,13 +90,45 @@ class AccordionTest {
         assertEquals(listOf(-1), jumps)
     }
 
+    @Test fun transientSourceFocusCannotCollapseTheDestinationDuringPlacement() = kotlinx.coroutines.test.runTest {
+        val accordion = Accordion("versions").also {
+            it.order = listOf("versions", "tracks")
+            it.scope = this
+        }
+        accordion.open("tracks")
+        accordion.blockFocus("tracks", true)
+        accordion.blockFocus("versions", true)
+        assertTrue(accordion.isExpanded("tracks"))
+        accordion.cancelNavigation()
+        accordion.blockFocus("versions", true)
+        assertTrue(accordion.isExpanded("versions"))
+    }
+
+    @Test fun recreatedControlsReuseOnlyTheLastRequesterOfTheirOwnBlock() {
+        val memory = FocusMemory()
+        val accordion = Accordion("versions").apply { this.memory = memory }
+        val version = FocusRequester()
+        val subtitle = FocusRequester()
+
+        accordion.recordFocus("versions", "version:A", version)
+        accordion.recordFocus("tracks", "sub:A:3", subtitle)
+        // During handoff the screen-wide key can still describe the old version card.
+        memory.lastKey = "version:A"
+        memory.focusedTarget = "version:A" to version
+        accordion.noteFocus("tracks")
+
+        assertSame(version, accordion.rememberedRequester("versions", "version:A"))
+        assertSame(subtitle, accordion.rememberedRequester("tracks", "sub:A:3"))
+        assertNull(accordion.rememberedRequester("versions", "sub:A:3"))
+        assertNull(accordion.rememberedRequester("tracks", "sub:B:3"))
+    }
+
     @Test fun eachBlockKeepsItsOwnLastElement() {
         val memory = FocusMemory()
         val accordion = Accordion("episodes").apply { order = listOf("episodes", "versions"); this.memory = memory }
         memory.lastKey = "episode:s1:e1"
         accordion.noteFocus("episodes")
-        memory.lastKey = "画质 1080p"
-        accordion.noteFocus("versions")
+        accordion.recordFocus("versions", "画质 1080p", FocusRequester())
         assertEquals("episode:s1:e1", accordion.remembered("episodes"))
         assertEquals("画质 1080p", accordion.remembered("versions"))
         // While focus is being restored into a block, lastKey already names that block's element.

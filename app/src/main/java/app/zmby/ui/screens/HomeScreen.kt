@@ -4,6 +4,7 @@ import app.zmby.TraceRecomposition
 import app.zmby.media.workTitleOf
 import app.zmby.media.titleOf
 import androidx.compose.foundation.background
+import androidx.compose.foundation.onFocusedBoundsChanged
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -119,7 +120,6 @@ import androidx.compose.ui.platform.LocalFocusManager
 import app.zmby.ui.LocalNavEntry
 
 /** How many 在看 cards the home row shows before 「全部 ›」. */
-private const val HOME_WATCHING = 12
 
 /** Top of the focusable content, just under the top bar (which ends at 110 on the design grid). */
 private val CONTENT_TOP = 120.dp
@@ -184,11 +184,11 @@ fun HomeScreen(nav: Nav, tab: Int, onExit: () -> Unit, onTab: (Int) -> Unit) {
         memory?.beginRestore()
     }
     LaunchedEffect(vm) {
-        vm.watching.collect { watching ->
+        vm.homeWatching.collect { watching ->
             val (key, index) = removedWatching ?: return@collect
             if (watching.any { it.key == key }) return@collect
             removedWatching = null
-            val neighbor = watching.take(HOME_WATCHING).getOrNull(index.coerceAtMost(HOME_WATCHING - 1).coerceAtMost(watching.lastIndex))
+            val neighbor = watching.getOrNull(index.coerceAtMost(watching.lastIndex))
             if (neighbor != null && memory != null) {
                 memory.lastKey = "watching:${neighbor.key}"
                 memory.beginRestore()
@@ -253,7 +253,7 @@ fun HomeScreen(nav: Nav, tab: Int, onExit: () -> Unit, onTab: (Int) -> Unit) {
             // 在看 has its own actions. Other home cards keep the sidebar Menu shortcut.
             if (tab == 0 && sideBlock.intValue == 0 && e.key == Key.Menu) {
                 if (e.type == KeyEventType.KeyDown && e.nativeKeyEvent.repeatCount == 0) {
-                    val card = vm.watching.value.firstOrNull { "watching:${it.key}" == memory?.lastKey }
+                    val card = vm.homeWatching.value.firstOrNull { "watching:${it.key}" == memory?.lastKey }
                     if (card != null && !sideOpen) watchingMenu = card else sideOpen = true
                 }
                 true
@@ -305,7 +305,7 @@ fun HomeScreen(nav: Nav, tab: Int, onExit: () -> Unit, onTab: (Int) -> Unit) {
         }
         if (tokenInput) PhoneInputDialog(InputField.TmdbToken, onDismiss = ::closePanel, onRemote = { tokenInput = false; nav.go(Route.Settings) })
         WatchingMenuHost(watchingMenu, nav, vm, onClose = ::closeWatchingMenu, onRemove = { card ->
-            removedWatching = card.key to vm.watching.value.indexOfFirst { it.key == card.key }.coerceAtLeast(0)
+            removedWatching = card.key to vm.homeWatching.value.indexOfFirst { it.key == card.key }.coerceAtLeast(0)
         })
         if (!sideOpen) SideNavHint()
         HomeSideNav(vm, sideOpen, tab, onPick = ::pick, onDismiss = ::closeSide)
@@ -504,7 +504,7 @@ private fun HomeHeroItem(nav: Nav, vm: HomeViewModel, carousel: HeroCarousel, ha
                     // Nothing cached and nothing from the servers (P4 离线与错误处理): say why and offer a retry.
                     val health by app.registry.servers.collectAsStateWithLifecycle()
                     val rows by vm.rows.collectAsStateWithLifecycle()
-                    val watching by vm.watching.collectAsStateWithLifecycle()
+                    val watching by vm.homeWatching.collectAsStateWithLifecycle()
                     val enabled = health.filter { it.enabled }
                     val allOff = enabled.isNotEmpty() && enabled.all { it.health == Health.Off }
                     val layout by vm.layout.collectAsStateWithLifecycle()
@@ -536,17 +536,17 @@ private fun HomeHeroItem(nav: Nav, vm: HomeViewModel, carousel: HeroCarousel, ha
 @Composable
 private fun HomeWatchingRow(nav: Nav, vm: HomeViewModel, onWatching: () -> Unit, onWatchingMenu: (WatchCard) -> Unit) {
     TraceRecomposition("Home.row.watching")
-    val watching by vm.watching.collectAsStateWithLifecycle()
+    val watching by vm.homeWatching.collectAsStateWithLifecycle()
     val faces = LocalContext.current.zmby.cardFaces.version.collectAsStateWithLifecycle()
     val openWatching = rememberWatchingPlayback(nav)
-    Column(Modifier.cachedLayer(), verticalArrangement = Arrangement.spacedBy(22.dp)) {
+    Column(Modifier.homeRowLayer(), verticalArrangement = Arrangement.spacedBy(22.dp)) {
         Box(Modifier.padding(start = 80.dp)) { RowTitle("在看") }
         LazyRow(
             modifier = Modifier.horizontalRow(),
             contentPadding = PaddingValues(start = 80.dp, end = 120.dp, bottom = 48.dp),
             horizontalArrangement = Arrangement.spacedBy(36.dp),
         ) {
-            items(watching.take(HOME_WATCHING), key = { it.key }, contentType = { "watching" }) { card ->
+            items(watching, key = { it.key }, contentType = { "watching" }) { card ->
                 WatchingRowCard(card, rememberWatchTitle(card, faces.value), onClick = { openWatching(card) }, onMenu = { onWatchingMenu(card) }, focusKey = "watching:${card.key}")
             }
             item(key = "watching:all", contentType = "more") {
@@ -562,7 +562,7 @@ private fun HomeWatchingRow(nav: Nav, vm: HomeViewModel, onWatching: () -> Unit,
 private fun HomeLibrariesRow(vm: HomeViewModel, onLibrary: (ServerItem) -> Unit) {
     TraceRecomposition("Home.row.libraries")
     val libs by vm.librariesRow.collectAsStateWithLifecycle()
-    Column(Modifier.cachedLayer(), verticalArrangement = Arrangement.spacedBy(22.dp)) {
+    Column(Modifier.homeRowLayer(), verticalArrangement = Arrangement.spacedBy(22.dp)) {
         Box(Modifier.padding(start = 80.dp)) { RowTitle("媒体库") }
         LazyRow(
             modifier = Modifier.horizontalRow(),
@@ -581,7 +581,7 @@ private fun HomeLibrariesRow(vm: HomeViewModel, onLibrary: (ServerItem) -> Unit)
 private fun PosterRow(title: String, cards: List<PosterModel>, bottom: androidx.compose.ui.unit.Dp, onOpen: (PosterModel) -> Unit) {
     val app = LocalContext.current.zmby
     val scope = rememberCoroutineScope()
-    Column(Modifier.cachedLayer(), verticalArrangement = Arrangement.spacedBy(22.dp)) {
+    Column(Modifier.homeRowLayer(), verticalArrangement = Arrangement.spacedBy(22.dp)) {
         Box(Modifier.padding(start = 80.dp)) { RowTitle(title) }
         LazyRow(
             modifier = Modifier.horizontalRow(),
@@ -614,3 +614,16 @@ internal fun genresLabel(item: BaseItemDto): String? = item.genres.take(2).joinT
  */
 private fun Modifier.cachedLayer(): Modifier = if ("rowlayer" in Diagnostics.drawOff) this else
     graphicsLayer { compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen }
+
+/** Inactive rows can reuse their texture as the page scrolls. On the row being navigated, reuse
+ * the cards' own render nodes so two scale animations don't redraw the entire row texture. */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+private fun Modifier.homeRowLayer(): Modifier {
+    if ("rowlayer" in Diagnostics.drawOff) return this
+    var containsFocus by remember { mutableStateOf(false) }
+    return onFocusedBoundsChanged { containsFocus = it != null }.graphicsLayer {
+        compositingStrategy = if (containsFocus) androidx.compose.ui.graphics.CompositingStrategy.Auto
+            else androidx.compose.ui.graphics.CompositingStrategy.Offscreen
+    }
+}

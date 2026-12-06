@@ -22,42 +22,61 @@ class DetailMetadataLoaderTest {
     private val item = BaseItemDto("server-item",type="Series",name="Server name",providerIds=mapOf("Tmdb" to "10"))
     private val ref = CatalogId("tmdb","tv","10")
     private val work = CatalogWork(ref,"Provider title")
-    @Test fun `list identity starts provider and resource lookup without full server metadata or flash`() = runTest {
-        var full=0; var identity=0; var fetching=false
-        val events=mutableListOf<DetailMetadata>()
-        val loader=DetailMetadataLoader({item},{identity++;item},{full++;item},{ref},{null},{ fetching=true; delay(100);work })
-        val task=launch { loader.load(null,true) { events+=it } }
+    @Test fun `known identity starts the catalogue while the server detail is still pending`() = runTest {
+        val server = CompletableDeferred<BaseItemDto>()
+        val body = CompletableDeferred<CatalogWork>()
+        val events = mutableListOf<DetailMetadata>()
+        var fullStarted = false
+        val loader = DetailMetadataLoader({ item }, { fullStarted = true; server.await() }, { ref }, { null }, { _, publish ->
+            publish(work)
+            body.await()
+        })
+        val task = launch { loader.load(null, true, publish = events::add) }
         runCurrent()
-        assertTrue(fetching);assertEquals(ref,events.first().identity?.ref)
-        advanceUntilIdle();task.join()
-        assertEquals(0,full);assertEquals(0,identity);assertFalse(events.any { it.fallbackReady });assertEquals(work,events.last().work)
+        assertTrue(fullStarted)
+        assertEquals(ref, events.first().identity?.ref)
+        assertEquals(work, events.last().work)
+        server.complete(item)
+        runCurrent()
+        assertFalse(task.isCompleted)
+        body.complete(work)
+        task.join()
     }
-    @Test fun `slow provider may show list fallback but never requests full server descriptions on success`() = runTest {
-        var full=0
-        val events=mutableListOf<DetailMetadata>()
-        val loader=DetailMetadataLoader({item},{item},{full++;item},{ref},{null},{ delay(1000);work })
-        loader.load(null,true) { events+=it }
-        assertTrue(events.any { it.fallbackReady });assertEquals(work,events.last().work);assertEquals(0,full)
-    }
-    @Test fun `missing IDs use lightweight identity before full metadata and failed providers fall back`() = runTest {
-        val calls=mutableListOf<String>()
-        val loader=DetailMetadataLoader({item.copy(providerIds=emptyMap())},{calls+="identity";item},{calls+="full";item},{calls+="resolve";ref},{null},{calls+="provider";error("offline")})
-        val events=mutableListOf<DetailMetadata>();loader.load(null,true) { events+=it }
-        assertEquals(listOf("identity","resolve","provider","full"),calls);assertTrue(events.last().fallbackReady)
-    }
-    @Test fun `cached metadata is retained when refresh fails and cancellation never starts server fallback`() = runTest {
-        var full=0
-        val loader=DetailMetadataLoader({item},{item},{full++;item},{ref},{work},{error("offline")})
-        val events=mutableListOf<DetailMetadata>();loader.load(null,true) { events+=it }
-        assertEquals(work,events.last().work);assertEquals(0,full)
-        val cancelled=DetailMetadataLoader({item},{item},{full++;item},{ref},{null},{awaitCancellation()})
-        val job=launch { cancelled.load(null,true) {} };runCurrent();job.cancelAndJoin();assertEquals(0,full)
-    }
-    @Test fun `failed identity and provider still retain newly fetched server fallback`() = runTest {
-        val events=mutableListOf<DetailMetadata>()
-        val loader=DetailMetadataLoader({null},{error("unsupported identity endpoint")},{item},{ref},{null},{error("offline")})
-        loader.load(null,true) { events+=it }
+
+    @Test fun `one full item supplies missing IDs and survives provider failure`() = runTest {
+        var reads = 0
+        val loader = DetailMetadataLoader({ null }, { reads++; item }, { ref }, { null }, { _, _ -> error("offline") })
+        val events = mutableListOf<DetailMetadata>()
+        loader.load(null, true, publish = events::add)
+        assertEquals(1, reads)
+        assertEquals(ref, events.first().identity?.ref)
         assertTrue(events.last().fallbackReady)
+        assertNull(events.last().error)
+    }
+
+    @Test fun `server and refresh failures retain cached catalogue work`() = runTest {
+        val loader = DetailMetadataLoader({ null }, { error("offline") }, { null }, { work }, { _, _ -> error("offline") })
+        val events = mutableListOf<DetailMetadata>()
+        loader.load(ref, true, publish = events::add)
+        assertEquals(work, events.last().work)
+        assertNull(events.last().error)
+    }
+
+    @Test fun `leaving the page cancels both requests`() = runTest {
+        var finished = 0
+        val loader = DetailMetadataLoader({ item }, { try { awaitCancellation() } finally { finished++ } },
+            { ref }, { null }, { _, _ -> try { awaitCancellation() } finally { finished++ } })
+        val job = launch { loader.load(ref, true) {} }
+        runCurrent()
+        job.cancelAndJoin()
+        assertEquals(2, finished)
+    }
+
+    @Test fun `resource only never requests the catalogue even with a known ID`() = runTest {
+        val loader = DetailMetadataLoader({ null }, { item }, { fail("resolve"); null }, { fail("cache"); null }, { _, _ -> error("fetch") })
+        val events = mutableListOf<DetailMetadata>()
+        loader.load(ref, true, resourceOnly = true, publish = events::add)
+        assertTrue(events.single().fallbackReady)
     }
     @Test fun `episode focus coordinates survive server and provider item ID differences`() {
         assertEquals(episodeSlot(1,7,"emby-77"),episodeSlot(1,7,"tmdb-999"))

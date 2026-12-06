@@ -1,5 +1,8 @@
 package app.zmby.ui.screens
 
+import app.zmby.media.titleOf
+
+import app.zmby.TraceDetailReady
 import app.zmby.TraceRecomposition
 import app.zmby.ui.userMessage
 import androidx.compose.foundation.layout.Arrangement
@@ -17,9 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -100,8 +101,6 @@ import app.zmby.ui.screenModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.zmby.ui.theme.Mono
 import app.zmby.ui.theme.Z
-import app.zmby.ui.theme.detailPageScrollSpec
-import app.zmby.ui.theme.defaultScrollSpec
 import app.zmby.zidoo.ZidooIntents
 import app.zmby.zidoo.ZidooTracks
 import app.zmby.zmby
@@ -117,47 +116,48 @@ import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.focus.onFocusChanged
 
 @Composable
-fun DetailScreen(nav: Nav, server: String, itemId: String, resourceOnly: Boolean = false, provider: app.zmby.catalog.CatalogId? = null) {
+fun DetailScreen(nav: Nav, server: String, itemId: String, resourceOnly: Boolean = false, provider: app.zmby.catalog.CatalogId? = null, seed: BaseItemDto? = null) {
     TraceRecomposition("Detail.root")
+    val openedAt = app.zmby.ui.rememberShownAt()
     val context = LocalContext.current
     val app = context.zmby
     val library = app.library
     val tick = rememberResumeTick()
-    // Local first: the cached item shows at once; canonical metadata replaces its fields in place.
-    val vm = screenModel("detail:$server:$itemId") { MovieDetailViewModel(app, server, itemId, provider, resourceOnly) }
+    // The entry card and cached server item can both render before catalogue data is ready.
+    val vm = screenModel("detail:$server:$itemId") { MovieDetailViewModel(app, server, itemId, provider, resourceOnly, seed) }
     val languages by app.settings.metadataLanguage.flow.collectAsStateWithLifecycle()
     val posters by app.settings.posterLanguage.flow.collectAsStateWithLifecycle()
     val logos by app.settings.logoLanguage.flow.collectAsStateWithLifecycle()
     val token by app.settings.tmdbToken.flow.collectAsStateWithLifecycle()
-    LaunchedEffect(tick, languages, posters, logos, token) { vm.refresh(replace = true, force = tick > 0) }
+    val enabledCatalogs by vm.metadataCatalogs.collectAsStateWithLifecycle()
+    LaunchedEffect(tick, languages, posters, logos, token, enabledCatalogs) { vm.refresh(replace = true, force = tick > 0) }
     LaunchedEffect(tick) { vm.tick.value = tick }
     val canonical = vm.canonical.collectAsStateWithLifecycle().value
     val lookup by vm.lookup.collectAsStateWithLifecycle()
-    val fallbackReady by vm.fallbackReady.collectAsStateWithLifecycle()
     val cached by vm.detail.collectAsStateWithLifecycle()
     val error by vm.error.collectAsStateWithLifecycle()
+    TraceDetailReady("Detail", openedAt, "server", cached != null)
+    TraceDetailReady("Detail", openedAt, "catalogue", canonical != null)
     // Versions live in the ViewModel and only the sections showing them read them (R4); the page needs
     // to know whether there is anything to show and the other servers' copies (for 为你推荐).
     val versionsShown by vm.versionsShown.collectAsStateWithLifecycle()
     val hasPlayable by vm.hasPlayable.collectAsStateWithLifecycle()
+    TraceDetailReady("Detail", openedAt, "playable", hasPlayable)
     val instances by vm.instances.collectAsStateWithLifecycle()
-    val metadataItem = cached?.ref?.item ?: canonical?.item()
+    val metadataItem = cached?.ref?.item ?: canonical?.item() ?: seed
     val lookupWork = canonical ?: lookup
     val it = metadataItem
-    if (it == null || canonical == null && !fallbackReady) {
-        LoadState(error, onRetry = { if(server != "catalog") app.registry.retry(server); vm.refresh() }, onServers = { nav.go(Route.Servers) })
+    if (it == null) {
+        LoadState(error, onRetry = { if(server != "catalog") app.registry.retry(server); vm.refresh() }, onServers = { nav.go(Route.Servers) }, onBackWhileLoading = nav::back)
         return
     }
     val ref = cached?.ref ?: canonical?.cardRef() ?: ServerItem("catalog", it)
-    // 影片信息来源 field by field (统一数据层 ④): the page's own copy and the other servers' copies.
-    // The other catalogue's entry fills fields too (TMDB 与 Bangumi 互补); 演职人员 come from the first
-    // source in that order that has people.
-    val sourceRows by app.sources.rows.collectAsStateWithLifecycle()
-    val companion by vm.companion.collectAsStateWithLifecycle()
-    val catalogs = remember(canonical, companion) { catalogsOf(canonical, companion) }
-    val copies = remember(ref, instances) { (listOf(ref) + instances).distinctBy { c -> c.key } }
-    val display = remember(catalogs, copies, sourceRows) { MetadataMerge.display(app.sources.metadata(), catalogs, copies) { app.display(it) } }
-    val castSource = remember(catalogs, copies, sourceRows) { MetadataMerge.cast(app.sources.metadata(), catalogs, copies) }
+    // Server fields, catalogue supplements and credits are merged by the ViewModel.
+    val presentation by vm.presentation.collectAsStateWithLifecycle()
+    val display = presentation?.display?.takeIf { it.title.isNotBlank() } ?: DetailDisplay(
+        titleOf(ref.item), ref.item.overview, ref.item.genres, ref.item.productionYear, null, null, false, null, null)
+
+    val castSource = presentation?.cast ?: MetadataMerge.Cast.None
     // OK on a version selects it (the header's play button and the cards below use it); until then
     // the copy holding the merged 在看 resume point, the last successfully played version, then
     // VersionRanker's default, is selected. While focus is on the version cards, the focused one previews its tracks.
@@ -167,19 +167,22 @@ fun DetailScreen(nav: Nav, server: String, itemId: String, resourceOnly: Boolean
     fun tracksFor(v: Version?) = v?.let { picks[it.key] } ?: v?.let { app.playbackMemory.tracksFor(it.ref, it.source) } ?: TrackChoice()
     fun playVersion(v: Version, startMs: Long, versions: VersionsState, menu: Boolean = false) =
         play(context, v.ref, startMs, v.source.id, tracksFor(v), versions.alternatesTo(v), versions.copies, menu)
-    val scroll = rememberScrollState()
+    val scroll = rememberDetailListState()
     val heading = rememberDetailHeading(scroll, gap = 22f)
     val accordion = rememberAccordion(SECTION_VERSIONS, scroll)
 
     var marking by remember { mutableStateOf<ServerItem?>(null) }
     val danmu = rememberDanmuPanel()
-    val cast = remember(castSource) { castCards(app, nav, castSource) }
+    val cast by androidx.compose.runtime.produceState(emptyList<CastCard>(), castSource, nav) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { castCards(app, nav, castSource) }
+    }
     val hasVersions = it.type in setOf("Movie", "Video", "Episode") || lookupWork != null || versionsShown
     // 为你推荐 (ui-spec §2.14): keyed by the work's external identity when it has one.
     val tmdbId = detailRecommendationId(it, lookupWork?.ref)
     val recKey = tmdbId?.let { r -> "movie:tmdb:${r.id}" } ?: Keys.work(ref.server, ref.item)
     val recCopies = remember(cached?.ref?.key, instances) { (listOfNotNull(cached?.ref) + instances).distinctBy { c -> c.key } }
-    val recs = rememberRecommendations(recKey, recCopies, tmdbId, tick).orEmpty()
+    val recs = rememberRecommendations(recKey, recCopies, tmdbId, tick)
+    val hasRecs by remember(recs) { androidx.compose.runtime.derivedStateOf { !recs.value.isNullOrEmpty() } }
     val collections = vm.collections.collectAsStateWithLifecycle()
     val hasCollections by remember(collections) { derivedStateOf { collections.value.isNotEmpty() } }
     // The blocks in page order; only those with something to show (ui-spec §2.14).
@@ -188,9 +191,9 @@ fun DetailScreen(nav: Nav, server: String, itemId: String, resourceOnly: Boolean
         SECTION_VERSIONS.takeIf { hasVersions },
         SECTION_TRACKS.takeIf { hasPlayable },
         SECTION_CAST.takeIf { cast.isNotEmpty() },
-        SECTION_RECS.takeIf { recs.isNotEmpty() },
+        SECTION_RECS.takeIf { hasRecs },
     ))
-    val headerPlay = remember { FocusRequester() }
+    val headerPlay = rememberInitialFocus(itemId)
     accordion.header = headerPlay
     // The work's IMDb trailer behind the backdrop (trailer design); released when the page pauses or leaves.
     val trailer = rememberTrailerPlayer()
@@ -201,43 +204,33 @@ fun DetailScreen(nav: Nav, server: String, itemId: String, resourceOnly: Boolean
       ActionFeedbackHost(Modifier.fillMaxSize()) {
         BackdropLayer(Modifier.fillMaxSize(), blurProgress = { heading.backdropProgress }, trailer = trailer)
         // Section changes align the context row; inner card focus must not move the whole page.
-        @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-        androidx.compose.runtime.CompositionLocalProvider(androidx.compose.foundation.gestures.LocalBringIntoViewSpec provides detailPageScrollSpec) {
-        Box(Modifier.fillMaxSize().verticalScroll(scroll)) {
-          @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-          androidx.compose.runtime.CompositionLocalProvider(androidx.compose.foundation.gestures.LocalBringIntoViewSpec provides defaultScrollSpec) {
-            Column(Modifier.fillMaxWidth()) {
-                // The version that plays: its own item (another server's copy has its own resume point).
+        DetailViewport(scroll, Modifier.fillMaxSize()) {
+            detailItem("header") {
                 DetailHeaderHost(vm, selection, ref, display, heading, accordion, danmu, headerPlay, fullTrailer, ::playVersion, onMarks = { marking = it })
                 Spacer(Modifier.height(44.dp))
-                if (hasCollections) {
-                    // Like 剧集, it never collapses.
-                    DetailBlock(accordion, SECTION_COLLECTION) {
-                        MovieCollectionBlock(nav, collections.value, vm.collections, accordion.entry(SECTION_COLLECTION))
-                    }
+            }
+            if (hasCollections) detailItem(SECTION_COLLECTION) {
+                DetailBlock(accordion, SECTION_COLLECTION) {
+                    MovieCollectionBlock(nav, collections.value, vm.collections, accordion.entry(SECTION_COLLECTION))
                 }
-                if (hasVersions) {
-                    DetailVersionsHost(vm, selection, accordion, ::tracksFor, ::playVersion) { v -> library.rememberVersion(Keys.work(server, it), v.server.id, v.source.id) }
-                } else {
-                    Text("暂无资源", fontSize = 21.sp, color = Z.textTertiary, modifier = Modifier.padding(horizontal = 80.dp))
-                }
-                if (hasPlayable) DetailTracks(vm, selection, accordion, ::tracksFor) { v, c -> picks = picks + (v.key to c) }
-                // 演职人员 (ui-spec §2.2 4), then 为你推荐 (§2.14).
-                if (cast.isNotEmpty()) {
-                    DetailBlock(accordion, SECTION_CAST) {
-                        AfterFirstFrame { CastBlock(cast, accordion.entry(SECTION_CAST)) }
-                    }
-                }
-                if (recs.isNotEmpty()) {
-                    DetailBlock(accordion, SECTION_RECS) {
-                        AfterFirstFrame { RecommendationsBlock(nav, recs, accordion.entry(SECTION_RECS)) }
-                    }
-                }
+            }
+            if (hasVersions) detailItem(SECTION_VERSIONS) {
+                DetailVersionsHost(vm, selection, accordion, ::tracksFor, ::playVersion) { v -> library.rememberVersion(Keys.work(server, it), v.server.id, v.source.id) }
+            }
+            if (hasPlayable) detailItem(SECTION_TRACKS) {
+                DetailTracks(vm, selection, accordion, ::tracksFor) { v, c -> picks = picks + (v.key to c) }
+            }
+            if (cast.isNotEmpty()) detailItem(SECTION_CAST) {
+                DetailBlock(accordion, SECTION_CAST) { CastBlock(cast, accordion.entry(SECTION_CAST)) }
+            }
+            if (hasRecs) detailItem(SECTION_RECS) {
+                DetailBlock(accordion, SECTION_RECS) { RecommendationsBlock(nav, recs.value.orEmpty(), accordion.entry(SECTION_RECS)) }
+            }
+            detailItem("related") {
+                if (!hasVersions) Text("暂无资源", fontSize = 21.sp, color = Z.textTertiary, modifier = Modifier.padding(horizontal = 80.dp))
                 CatalogRelated(nav, canonical, cached?.ref)
                 Spacer(Modifier.height(600.dp))
             }
-          }
-        }
         }
         DetailCompactHeader(vm, selection, heading, display, detailMeta(it, display))
         marking?.let { m -> SegmentMarksPanel(m.server, m.item, onDismiss = { marking = null }) }
@@ -295,38 +288,25 @@ private fun DetailVersionsHost(vm: MovieDetailViewModel, selection: EpisodeSelec
     val view by vm.view.collectAsStateWithLifecycle()
     val versions = view.versions
     val selected = selection.selected(view)
-    // The hidden version cards catch up once the servers' answers settle (rememberSettled).
-    val full = rememberSettled(view, accordion.isExpanded(SECTION_VERSIONS))
     CollapsibleSection(accordion, SECTION_VERSIONS, "版本", versionCount(versions, selected), summary = {
         selected?.let { VersionSummary(it, tracksFor(it)) }
             ?: SummaryText(if (versions.searching > 0) "正在查找资源…" else "暂无可播放的版本")
     }) {
         Box(Modifier.padding(vertical = 20.dp)) {
-            VersionSection(full.versions, selection.selected(full), onSelect = { v -> selection.pick(null, v); onPicked(v) },
+            VersionSection(view.versions, selection.selected(view), onSelect = { v -> selection.pick(null, v); onPicked(v) },
                 onPreview = { v -> selection.preview(null, v) },
-                onPlay = { card, menu -> val v = full.merged.of(card); playVersion(v, if (menu) 0L else v.item.resumeMs, full.versions, menu) },
+                onPlay = { card, menu -> val v = view.merged.of(card); playVersion(v, if (menu) 0L else v.item.resumeMs, view.versions, menu) },
                 entry = accordion.entry(SECTION_VERSIONS), hold = holdHint(accordion.order, SECTION_VERSIONS))
         }
     }
 }
 
-/** 音轨与字幕 of the previewed version, else the selected one. */
+/** Movie track summary and controls share the same selection rules as a series episode. */
 @Composable
 private fun DetailTracks(vm: MovieDetailViewModel, selection: EpisodeSelection, accordion: Accordion, tracksFor: (Version?) -> TrackChoice, onChoice: (Version, TrackChoice) -> Unit) {
     TraceRecomposition("Detail.tracks")
     val view by vm.view.collectAsStateWithLifecycle()
-    val v = selection.trackVersion(view) ?: return
-    val full = rememberSettled(view, accordion.isExpanded(SECTION_TRACKS))
-    CollapsibleSection(accordion, SECTION_TRACKS, "音轨与字幕", "${v.source.subtitleStreams.size} 条字幕", barHeight = 112.dp, summary = {
-        TrackSummary(v, tracksFor(v))
-    }) {
-        val fv = selection.trackVersion(full) ?: v
-        Box(Modifier.padding(vertical = 20.dp)) {
-            TrackSection(fv, chapters = fv.item.chapters.size, runtimeTicks = fv.item.runTimeTicks, choice = tracksFor(fv), entry = accordion.entry(SECTION_TRACKS), hold = holdHint(accordion.order, SECTION_TRACKS)) { c ->
-                onChoice(fv, c)
-            }
-        }
-    }
+    DetailTrackPanel(view, selection, accordion, tracksFor, onChoice)
 }
 
 @Composable
@@ -385,7 +365,7 @@ private fun DetailHeader(ref: ServerItem, display: DetailDisplay, heading: Detai
             GlassButton(
                 if (playItem == null) availability else if (resume > 0) "继续播放 · ${formatClock(resume)}" else "播放",
                 { if (playItem == null) onRetry() else onPlay(resume) },
-                Modifier.focusRequester(rememberInitialFocus(item.id)).then(if (playRequester != null) Modifier.focusRequester(playRequester) else Modifier),
+                if (playRequester != null) Modifier.focusRequester(playRequester) else Modifier,
                 glyph = Glyph.Play,
                 label = "detailPlay:${item.id}",
             )

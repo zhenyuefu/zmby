@@ -61,12 +61,12 @@ fun Modifier.detailGlass(shape: Shape): Modifier = composed {
 
 /**
  * The backdrop under a panel at [offset] (the blurred copy with the page's scrims), painted into
- * [outline] in one fill from [Backdrop.sliceSource] placed in backdrop coordinates (performance plan
+ * [outline] in one fill from [Backdrop.textures] placed in backdrop coordinates (performance plan
  * R6); under a clip it looked the same as four full-area layers.
  */
 private fun DrawScope.drawDetailSliceInto(backdrop: Backdrop, offset: Offset, outline: Outline) {
     val area = backdrop.coordinates?.size?.let { Size(it.width.toFloat(), it.height.toFloat()) } ?: return
-    val source = backdrop.sliceSource(area, this) ?: return
+    val source = backdrop.textures?.panel ?: return
     val s = area.width / source.width
     val shader = ImageShader(source, TileMode.Clamp, TileMode.Clamp).apply {
         setLocalMatrix(android.graphics.Matrix().apply { setScale(s, s); postTranslate(-offset.x, -offset.y) })
@@ -97,11 +97,14 @@ fun Modifier.detailTopGlass(progress: () -> Float): Modifier = composed {
 }
 
 private fun DrawScope.drawDetailSlice(backdrop: Backdrop, offset: Offset, alpha: Float = 1f) {
-    val image = backdrop.blurred ?: return
     val area = backdrop.coordinates?.size?.let { Size(it.width.toFloat(), it.height.toFloat()) } ?: return
     translate(-offset.x, -offset.y) {
-        drawCover(image, area, alpha)
-        with(backdrop.scrims) { draw(area, alpha) }
+        val slice = backdrop.textures?.panel
+        if (slice != null) drawCover(slice, area, alpha)
+        else backdrop.blurred?.let { image ->
+            drawCover(image, area, alpha)
+            with(backdrop.scrims) { draw(area, alpha) }
+        }
     }
 }
 

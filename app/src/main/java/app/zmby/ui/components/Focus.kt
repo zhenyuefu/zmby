@@ -17,11 +17,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.State
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
@@ -69,34 +71,9 @@ fun Focusable(
     propagateMinConstraints: Boolean = false,
     content: @Composable BoxScope.(focused: Boolean) -> Unit,
 ) {
-    val memory = LocalNavEntry.current?.focus
-    val restore = remember { FocusRequester() }
-    if (memory != null && focusKey != null) {
-        LaunchedEffect(memory.restorePending, memory.restoreRequest) {
-            if (memory.restorePending && memory.restoreKey == focusKey) {
-                val request = memory.restoreRequest
-                awaitFrame()
-                if (!memory.restorePending || memory.restoreRequest != request || memory.restoreKey != focusKey) return@LaunchedEffect
-                if (runCatching { restore.requestFocus() }.getOrDefault(false)) {
-                    memory.restored = true
-                    memory.restorePending = false
-                    ZLog.d("Focus", "restored $focusKey")
-                    Diagnostics.afterBack("focus", "restored")
-                }
-            }
-        }
-    }
-    val interaction = remember { MutableInteractionSource() }
-    // Read focus from the focus system itself: a FocusInteraction emitted before the interaction
-    // collector subscribes is lost, which left an initially focused toggle without its outline.
-    var focused by remember { mutableStateOf(false) }
-    val scale by animateFloatAsState(if (focused) focusedScale else 1f, tween(150), label = "focus-scale")
-    LaunchedEffect(focused) {
-        if (focused) {
-            ZLog.d("Focus", label ?: focusKey ?: "(unnamed)")
-            onFocus?.invoke()
-        }
-    }
+    val focused = remember { mutableStateOf(false) }
+    val input = Modifier.rememberFocusInput(focused, onClick, onFocus, label, focusKey)
+    val scale by animateFloatAsState(if (focused.value) focusedScale else 1f, tween(150), label = "focus-scale")
     Box(
         modifier
             .graphicsLayer {
@@ -105,17 +82,78 @@ fun Focusable(
                 transformOrigin = origin
                 alpha = if (dimmed) 0.58f else 1f
             }
-            .then(if (focused && shadow > 0.dp) Modifier.shadow(shadow, shape, clip = false, ambientColor = Color.Black, spotColor = Color.Black) else Modifier)
-            .then(if (focused && outline > 0.dp) Modifier.border(outline, Z.focusFill, shape) else Modifier)
-            .focusRequester(restore)
-            .onFocusChanged {
-                focused = it.isFocused
-                if (it.isFocused && memory != null && focusKey != null) memory.lastKey = focusKey
-            }
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
+            .then(if (focused.value && shadow > 0.dp) Modifier.shadow(shadow, shape, clip = false, ambientColor = Color.Black, spotColor = Color.Black) else Modifier)
+            .then(if (focused.value && outline > 0.dp) Modifier.border(outline, Z.focusFill, shape) else Modifier)
+            .then(input),
         propagateMinConstraints = propagateMinConstraints,
     ) {
-        content(focused)
+        content(focused.value)
+    }
+}
+
+/** Focus handoff shared by the rows of one collapsible detail section. */
+internal class SectionFocus(
+    val rememberedRequester: (String) -> FocusRequester?,
+    val step: (Int) -> Boolean,
+    val recordFocus: (String, FocusRequester) -> Unit,
+)
+internal val LocalSectionFocus = androidx.compose.runtime.staticCompositionLocalOf<SectionFocus?> { null }
+
+/** Shared input and restoration for controls and draw-only card focus. */
+@Composable
+internal fun Modifier.rememberFocusInput(focused: MutableState<Boolean>, onClick: () -> Unit, onFocus: (() -> Unit)?,
+    label: String?, focusKey: String?): Modifier {
+    val view = androidx.compose.ui.platform.LocalView.current
+    val memory = LocalNavEntry.current?.focus
+    val section = LocalSectionFocus.current
+    val restore = remember(focusKey, section) {
+        if (focusKey != null) section?.rememberedRequester(focusKey) ?: FocusRequester() else FocusRequester()
+    }
+    if (memory != null && focusKey != null) {
+        val targetRequest by remember(memory, focusKey) {
+            derivedStateOf {
+                val request = memory.restoreRequest
+                request.takeIf { memory.restorePending && memory.restoreKey == focusKey }
+            }
+        }
+        targetRequest?.let { request ->
+            LaunchedEffect(memory, focusKey, request) {
+                fun current() = memory.restorePending && memory.restoreRequest == request && memory.restoreKey == focusKey
+                if (!current()) return@LaunchedEffect
+                if (!runCatching { restore.requestFocus() }.getOrDefault(false)) {
+                    awaitFrame()
+                    if (!current() || !runCatching { restore.requestFocus() }.getOrDefault(false)) return@LaunchedEffect
+                }
+                memory.restored = true
+                memory.restorePending = false
+                ZLog.d("Focus", "restored $focusKey")
+                Diagnostics.afterBack("focus", "restored")
+            }
+        }
+    }
+    val interaction = remember { MutableInteractionSource() }
+    FocusCallback(focused, label ?: focusKey, onFocus)
+    return this
+        .focusRequester(restore)
+        .onFocusChanged {
+            if (it.isFocused && !focused.value && Diagnostics.enabled) Diagnostics.focusGained(view)
+            focused.value = it.isFocused
+            if (it.isFocused && memory != null && focusKey != null) {
+                memory.lastKey = focusKey
+                memory.focusedTarget = focusKey to restore
+                section?.recordFocus(focusKey, restore)
+            }
+        }
+        .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+}
+
+@Composable
+private fun FocusCallback(focused: State<Boolean>, label: String?, onFocus: (() -> Unit)?) {
+    LaunchedEffect(focused.value) {
+        if (focused.value) {
+            ZLog.d("Focus", label ?: "(unnamed)")
+            onFocus?.invoke()
+        }
     }
 }
 

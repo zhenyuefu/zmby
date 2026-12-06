@@ -4,6 +4,7 @@ import app.zmby.PlaybackActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.zmby.TraceDetailReady
 import app.zmby.TraceRecomposition
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.horizontalScroll
@@ -12,7 +13,6 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -34,8 +34,6 @@ import app.zmby.playback.TrackChoice
 import app.zmby.ui.*
 import app.zmby.ui.components.*
 import app.zmby.ui.theme.Z
-import app.zmby.ui.theme.detailPageScrollSpec
-import app.zmby.ui.theme.defaultScrollSpec
 import app.zmby.ui.theme.Mono
 import app.zmby.zmby
 import app.zmby.ui.components.rememberTrailerPlayer
@@ -53,28 +51,31 @@ internal data class EpisodeRow(val key: String, val item: BaseItemDto, val image
 
 /** The original series layout is shared by server entries, provider search and cached metadata. */
 @Composable
-fun SeriesScreen(nav: Nav, server: String, seriesId: String, episodeId: String? = null, provider: CatalogId? = null) {
+fun SeriesScreen(nav: Nav, server: String, seriesId: String, episodeId: String? = null, provider: CatalogId? = null, seed: BaseItemDto? = null) {
     TraceRecomposition("Series.root")
+    val openedAt = app.zmby.ui.rememberShownAt()
     val context = LocalContext.current
     val app = context.zmby
     val tick = rememberResumeTick()
     // Metadata and the episode pipeline (directories, resources, identities, rows) live in the
     // screen's ViewModel and are worked out off the main thread (performance plan R2).
-    val vm = screenModel("series:$server:$seriesId") { SeriesViewModel(app, server, seriesId, episodeId, provider) }
+    val vm = screenModel("series:$server:$seriesId") { SeriesViewModel(app, server, seriesId, episodeId, provider, seed) }
     val pipeline = vm.pipeline
     val languages by app.settings.metadataLanguage.flow.collectAsStateWithLifecycle()
     val posters by app.settings.posterLanguage.flow.collectAsStateWithLifecycle()
     val logos by app.settings.logoLanguage.flow.collectAsStateWithLifecycle()
     val token by app.settings.tmdbToken.flow.collectAsStateWithLifecycle()
-    LaunchedEffect(tick, languages, posters, logos, token) { vm.refresh(replace = true, force = tick > 0) }
+    val enabledCatalogs by vm.metadataCatalogs.collectAsStateWithLifecycle()
+    LaunchedEffect(tick, languages, posters, logos, token, enabledCatalogs) { vm.refresh(replace = true, force = tick > 0) }
     LaunchedEffect(tick) { pipeline.tick.value = tick }
     val cached by vm.detail.collectAsStateWithLifecycle()
     val canonical = vm.canonical.collectAsStateWithLifecycle().value
     val lookup by vm.lookup.collectAsStateWithLifecycle()
-    val fallbackReady by vm.fallbackReady.collectAsStateWithLifecycle()
     val error by vm.error.collectAsStateWithLifecycle()
+    TraceDetailReady("Series", openedAt, "server", cached != null)
+    TraceDetailReady("Series", openedAt, "catalogue", canonical != null)
     val fallback = cached?.ref
-    val s = fallback?.item ?: canonical?.item()
+    val s = fallback?.item ?: canonical?.item() ?: seed
     // The root reads only the page's shape (directory, seasons, size of the season shown): each server's
     // resources recompose the episode block and the header's availability line, not the page.
     val shape by pipeline.shape.collectAsStateWithLifecycle()
@@ -99,6 +100,7 @@ fun SeriesScreen(nav: Nav, server: String, seriesId: String, episodeId: String? 
     // The shown episode, its versions and selection are read only by the sections that show them
     // (performance plan R3): the page itself needs to know only whether there is something to play.
     val hasPlayable by vm.hasPlayable.collectAsStateWithLifecycle()
+    TraceDetailReady("Series", openedAt, "playable", hasPlayable)
     val selection = remember { EpisodeSelection() }
     var picks by rememberRetained("picks", seriesId) { mutableStateOf<Map<String, TrackChoice>>(emptyMap()) }
     fun tracks(v: Version) = picks[v.key] ?: app.playbackMemory.tracksFor(v.ref, v.source) ?: TrackChoice()
@@ -113,11 +115,10 @@ fun SeriesScreen(nav: Nav, server: String, seriesId: String, episodeId: String? 
     }
     fun playVersion(v: Version, startMs: Long, versions: VersionsState, menu: Boolean = false) =
         play(context, v.ref, startMs, v.source.id, tracks(v), versions.alternatesTo(v), versions.copies, menu, player::launch)
-    val scroll = rememberScrollState()
+    val scroll = rememberDetailListState()
     val heading = rememberDetailHeading(scroll, gap = 20f)
     val rowState = rememberLazyListState()
     val currentCard = remember { FocusRequester() }
-    val playButton = remember { FocusRequester() }
 
     var marking by remember { mutableStateOf<ServerItem?>(null) }
     val danmu = rememberDanmuPanel()
@@ -136,33 +137,36 @@ fun SeriesScreen(nav: Nav, server: String, seriesId: String, episodeId: String? 
             else row.resources.firstOrNull()?.let { play(context, it, row.item.resumeMs, launch = player::launch) }
         }
     }
-    if (s == null || canonical == null && !fallbackReady) {
-        LoadState(error, onRetry = { vm.refresh(replace = true); pipeline.resourceRetry.value++ }, onServers = { nav.go(Route.Servers) }); return
+    if (s == null) {
+        LoadState(error, onRetry = { vm.refresh(replace = true); pipeline.resourceRetry.value++ }, onServers = { nav.go(Route.Servers) }, onBackWhileLoading = nav::back); return
     }
     val ref = fallback ?: canonical?.cardRef() ?: ServerItem("catalog", s)
     // 影片信息来源 field by field (统一数据层 ④); the series' own copy is the server member.
-    val sourceRows by app.sources.rows.collectAsStateWithLifecycle()
-    val companion by vm.companion.collectAsStateWithLifecycle()
-    val catalogs = remember(canonical, companion) { catalogsOf(canonical, companion) }
-    val display = remember(catalogs, ref, sourceRows) { MetadataMerge.display(app.sources.metadata(), catalogs, listOf(ref)) { app.display(it) } }
+    val presentation by vm.presentation.collectAsStateWithLifecycle()
+    val display = presentation?.display?.takeIf { it.title.isNotBlank() } ?: DetailDisplay(
+        titleOf(ref.item), ref.item.overview, ref.item.genres, ref.item.productionYear, null, null, false, null, null)
+
     val seasonHeader = remember(display, shape, unsorted, server) {
         val seasonRef = shape.serverSeason?.let { ServerItem(server, it) }
         seriesHeading(display, shape, unsorted, seasonRef?.let(app::display))
     }
-    val castSource = remember(catalogs, ref, sourceRows) { MetadataMerge.cast(app.sources.metadata(), catalogs, listOf(ref)) }
+    val castSource = presentation?.cast ?: MetadataMerge.Cast.None
     var rowSeason by rememberSaveable { mutableIntStateOf(-1) }
     LaunchedEffect(seasonNumber) {
         if(rowSeason >= 0 && rowSeason != seasonNumber) rowState.scrollToItem(0)
         rowSeason = seasonNumber
     }
     val accordion = rememberAccordion(SECTION_EPISODES, scroll)
-    val cast = remember(castSource) { castCards(app, nav, castSource) }
+    val cast by androidx.compose.runtime.produceState(emptyList<CastCard>(), castSource, nav) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { castCards(app, nav, castSource) }
+    }
     // 为你推荐 of the series itself, not of the focused episode (ui-spec §2.14).
     val tmdbId = detailRecommendationId(s, (canonical ?: lookup)?.ref)
     val recKey = tmdbId?.let { r -> "series:tmdb:${r.id}" } ?: Keys.work(ref.server, ref.item)
     val seriesCopies by pipeline.seriesCopies.collectAsStateWithLifecycle()
     val recCopies = remember(fallback?.key, seriesCopies) { (listOfNotNull(fallback) + seriesCopies).distinctBy { c -> c.server } }
-    val recs = rememberRecommendations(recKey, recCopies, tmdbId, tick).orEmpty()
+    val recs = rememberRecommendations(recKey, recCopies, tmdbId, tick)
+    val hasRecs by remember(recs) { androidx.compose.runtime.derivedStateOf { !recs.value.isNullOrEmpty() } }
     // An episode is on screen whenever the season lists any (the versions section then says what it found).
     val hasVersions = !unsorted && (shape.episodeCount > 0 || directoryWork != null)
     val hasTracks = !unsorted && hasPlayable
@@ -171,9 +175,16 @@ fun SeriesScreen(nav: Nav, server: String, seriesId: String, episodeId: String? 
         SECTION_VERSIONS.takeIf { hasVersions },
         SECTION_TRACKS.takeIf { hasTracks },
         SECTION_CAST.takeIf { cast.isNotEmpty() },
-        SECTION_RECS.takeIf { recs.isNotEmpty() },
+        SECTION_RECS.takeIf { hasRecs },
     ), fallback = SECTION_EPISODES)
+    val playButton = rememberInitialFocus(seriesId)
     accordion.header = playButton
+    LaunchedEffect(finishedCopy, quickPickKey.value) {
+        if ((finishedCopy != null || quickPickKey.value != null) &&
+            scroll.layoutInfo.visibleItemsInfo.none { it.key == SECTION_EPISODES }) {
+            scroll.scrollToItem(1)
+        }
+    }
     val today = remember { java.time.LocalDate.now().toString() }
     if (mappingsOpen && directoryWork != null) SeriesMappingHost(pipeline, directoryWork, mappingSource, onDismiss = { mappingsOpen = false; mappingSource = null })
     if (quickSelect) QuickEpisodeHost(pipeline, display.title, seasons, seasonNumber,
@@ -189,12 +200,8 @@ fun SeriesScreen(nav: Nav, server: String, seriesId: String, episodeId: String? 
       ActionFeedbackHost(Modifier.fillMaxSize()) {
         BackdropLayer(Modifier.fillMaxSize(), blurProgress = { heading.backdropProgress }, trailer = trailer)
         // Section changes align the context row; inner card focus must not move the whole page.
-        @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-        androidx.compose.runtime.CompositionLocalProvider(androidx.compose.foundation.gestures.LocalBringIntoViewSpec provides detailPageScrollSpec) {
-        Box(Modifier.fillMaxSize().verticalScroll(scroll)) {
-          @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
-          androidx.compose.runtime.CompositionLocalProvider(androidx.compose.foundation.gestures.LocalBringIntoViewSpec provides defaultScrollSpec) {
-            Column(Modifier.fillMaxWidth()) {
+        DetailViewport(scroll, Modifier.fillMaxSize()) {
+            detailItem("header") {
                 SeriesHeaderHost(vm, selection, ref, seasonHeader.display, heading, recCopies, directoryWork,
                     playVersion = ::playVersion,
                     playButton = playButton,
@@ -206,28 +213,29 @@ fun SeriesScreen(nav: Nav, server: String, seriesId: String, episodeId: String? 
                     onRetry = { versions, failed -> versions.retry(); failed.forEach(app.registry::retry); pipeline.resourceRetry.value++ },
                     onDown = { accordion.open(SECTION_EPISODES) })
                 Spacer(Modifier.height(44.dp))
-                // 剧集 never collapses: the season row and the current episode stay in place (ui-spec §2.14).
+            }
+            detailItem(SECTION_EPISODES) {
                 DetailBlock(accordion, SECTION_EPISODES) {
                     SeriesEpisodesBlock(nav, pipeline, accordion, unsorted, { unsorted = it }, today, rowState, currentCard, focusedKey, playRow,
                         finishedCopy, finishedSeason, { finishedCopy = null }, quickPickKey, onMappings = { source -> mappingSource = source; mappingsOpen = true })
                 }
-                if (hasVersions) SeriesVersionsHost(vm, selection, accordion, ::tracks, ::playVersion)
-                if (hasTracks) SeriesTracksHost(vm, selection, accordion, ::tracks) { v, choice -> picks = picks + (v.key to choice) }
-                if (cast.isNotEmpty()) {
-                    DetailBlock(accordion, SECTION_CAST) {
-                        AfterFirstFrame { CastBlock(cast, accordion.entry(SECTION_CAST)) }
-                    }
-                }
-                if (recs.isNotEmpty()) {
-                    DetailBlock(accordion, SECTION_RECS) {
-                        AfterFirstFrame { RecommendationsBlock(nav, recs, accordion.entry(SECTION_RECS)) }
-                    }
-                }
+            }
+            if (hasVersions) detailItem(SECTION_VERSIONS) {
+                SeriesVersionsHost(vm, selection, accordion, ::tracks, ::playVersion)
+            }
+            if (hasTracks) detailItem(SECTION_TRACKS) {
+                SeriesTracksHost(vm, selection, accordion, ::tracks) { v, choice -> picks = picks + (v.key to choice) }
+            }
+            if (cast.isNotEmpty()) detailItem(SECTION_CAST) {
+                DetailBlock(accordion, SECTION_CAST) { CastBlock(cast, accordion.entry(SECTION_CAST)) }
+            }
+            if (hasRecs) detailItem(SECTION_RECS) {
+                DetailBlock(accordion, SECTION_RECS) { RecommendationsBlock(nav, recs.value.orEmpty(), accordion.entry(SECTION_RECS)) }
+            }
+            detailItem("related") {
                 CatalogRelated(nav, canonical, fallback)
                 Spacer(Modifier.height(600.dp))
             }
-          }
-        }
         }
         SeriesCompactHeader(vm, selection, heading, seasonHeader)
         marking?.let { SegmentMarksPanel(it.server, it.item, onDismiss = { marking = null }) }
@@ -371,8 +379,9 @@ internal class EpisodeSelection {
     fun selected(view: EpisodeView): Version? =
         picked.takeIf { key == view.shown?.key }?.let { p -> view.merged.ordered.firstOrNull { it.key == p.key } } ?: view.merged.default
 
-    /** The version whose tracks show: the previewed one, else the selected one. */
-    fun trackVersion(view: EpisodeView): Version? = previewed.takeIf { key == view.shown?.key } ?: selected(view)
+    /** Only the collapsed summary follows a preview. Focusable rows always edit the selected source. */
+    fun summaryVersion(view: EpisodeView, selected: Version): Version =
+        previewed.takeIf { key == view.shown?.key } ?: selected
 }
 
 @Composable
@@ -423,16 +432,14 @@ private fun SeriesVersionsHost(vm: SeriesViewModel, selection: EpisodeSelection,
     val view by vm.episodeView.collectAsStateWithLifecycle()
     val versions = view.versions
     val selected = selection.selected(view)
-    // The hidden version cards catch up when the row comes to rest (rememberSettled).
-    val full = rememberSettled(view, accordion.isExpanded(SECTION_VERSIONS))
     CollapsibleSection(accordion, SECTION_VERSIONS, "版本", versionCount(versions, selected), summary = {
         selected?.let { VersionSummary(it, tracks(it)) }
             ?: SummaryText(if (versions.searching > 0) "正在查找资源…" else "这一集暂无可播放的版本")
     }) {
-        val key = full.shown?.key
+        val key = view.shown?.key
         Box(Modifier.padding(vertical = 20.dp)) {
-            VersionSection(full.versions, selection.selected(full), { selection.pick(key, it) }, { selection.preview(key, it) },
-                { card, menu -> val v = full.merged.of(card); playVersion(v, if (menu) 0L else v.item.resumeMs, full.versions, menu) },
+            VersionSection(view.versions, selection.selected(view), { selection.pick(key, it) }, { selection.preview(key, it) },
+                { card, menu -> val v = view.merged.of(card); playVersion(v, if (menu) 0L else v.item.resumeMs, view.versions, menu) },
                 entry = accordion.entry(SECTION_VERSIONS), hold = holdHint(accordion.order, SECTION_VERSIONS))
         }
     }
@@ -443,12 +450,19 @@ private fun SeriesTracksHost(vm: SeriesViewModel, selection: EpisodeSelection, a
     onChoice: (Version, TrackChoice) -> Unit) {
     TraceRecomposition("Series.tracks")
     val view by vm.episodeView.collectAsStateWithLifecycle()
-    val v = selection.trackVersion(view) ?: return
-    val full = rememberSettled(view, accordion.isExpanded(SECTION_TRACKS))
-    CollapsibleSection(accordion, SECTION_TRACKS, "音轨与字幕", "${v.source.subtitleStreams.size} 条字幕", barHeight = 112.dp, summary = { TrackSummary(v, tracks(v)) }) {
-        val fv = selection.trackVersion(full) ?: v
+    DetailTrackPanel(view, selection, accordion, tracks, onChoice)
+}
+
+@Composable
+internal fun DetailTrackPanel(view: EpisodeView, selection: EpisodeSelection, accordion: Accordion,
+    tracks: (Version) -> TrackChoice, onChoice: (Version, TrackChoice) -> Unit) {
+    val selected = selection.selected(view) ?: return
+    val summary = selection.summaryVersion(view, selected)
+    CollapsibleSection(accordion, SECTION_TRACKS, "音轨与字幕", "${summary.source.subtitleStreams.size} 条字幕", barHeight = 112.dp,
+        summary = { TrackSummary(summary, tracks(summary)) }) {
         Box(Modifier.padding(vertical = 20.dp)) {
-            TrackSection(fv, fv.item.chapters.size, fv.item.runTimeTicks, tracks(fv), accordion.entry(SECTION_TRACKS), holdHint(accordion.order, SECTION_TRACKS)) { onChoice(fv, it) }
+            TrackSection(selected, selected.item.chapters.size, selected.item.runTimeTicks, tracks(selected), accordion.entry(SECTION_TRACKS),
+                holdHint(accordion.order, SECTION_TRACKS)) { onChoice(selected, it) }
         }
     }
 }
@@ -468,8 +482,9 @@ internal fun seriesHeading(series: DetailDisplay, shape: SeriesShape, unsorted: 
     val count = season.episodes.takeIf { it > 0 } ?: shape.episodeCount.takeIf { it > 0 }
     val genres = shape.serverSeason?.genres.orEmpty().ifEmpty { series.genres }
     val logo = artwork?.logo ?: series.logo
-    val title = if (logo == null) "${series.title} · $label" else series.title
-    val meta = listOfNotNull(label.takeIf { logo != null }, year?.toString(), count?.let { "$it 集" }, genres.take(2).joinToString(" · ").ifEmpty { null },
+    val hasLogo = logo != null || series.preferredLogo != null
+    val title = if (!hasLogo) "${series.title} · $label" else series.title
+    val meta = listOfNotNull(label.takeIf { hasLogo }, year?.toString(), count?.let { "$it 集" }, genres.take(2).joinToString(" · ").ifEmpty { null },
         season.rating?.takeIf { it > 0 }?.let { "本季评分 %.1f".format(java.util.Locale.ROOT, it) }).joinToString(" · ")
     val overview = season.overview?.takeIf { it.isNotBlank() }
         ?: series.overview?.takeIf { it.isNotBlank() }?.let { "全剧简介 · $it" }
@@ -585,7 +600,7 @@ private fun UnsortedRow(nav: Nav, items: List<ServerItem>, reasons: Map<String, 
         LazyRow(Modifier.horizontalRow(), state = rowState, contentPadding = PaddingValues(start = 80.dp, end = 120.dp), horizontalArrangement = Arrangement.spacedBy(30.dp)) {
             items(items, key = { it.key }, contentType = { "unsorted" }) { r ->
                 val code = unsortedCode(r.item) ?: reasons[r.key] ?: "没有季集编号"
-                MediaCard16x9(app.library.landscapeImage(r), { nav.go(Route.Detail(r.server, r.item.id, resourceOnly = true)) }, width = 340.dp,
+                MediaCard16x9(app.library.landscapeImage(r), { nav.go(Route.Detail(r.server, r.item.id, resourceOnly = true, seed = r.item)) }, width = 340.dp,
                     topStart = app.registry.get(r.server)?.name, onFocus = { focusedKey = r.key }, focusKey = "unsorted:${r.key}",
                     modifier = if (r.key == focused?.key) Modifier.focusRequester(entry) else Modifier) {
                     Column {
@@ -615,7 +630,7 @@ private fun UnsortedRow(nav: Nav, items: List<ServerItem>, reasons: Map<String, 
                 Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                     GlassButton("播放", { play(context, r, r.item.resumeMs) }, glyph = Glyph.Play, label = "播放未归类 ${r.key}")
                     GlassButton("映射季集", { onMap(r) }, label = "映射季集 ${r.key}")
-                    GlassButton("详情", { nav.go(Route.Detail(r.server, r.item.id, resourceOnly = true)) }, label = "未归类详情 ${r.key}")
+                    GlassButton("详情", { nav.go(Route.Detail(r.server, r.item.id, resourceOnly = true, seed = r.item)) }, label = "未归类详情 ${r.key}")
                 }
             }
         }
@@ -686,7 +701,7 @@ private fun SeriesHeader(
             val resumeMs = playItem?.let { resumeMsOf(it) } ?: 0L
             val label = if(current != null && playItem != null) seriesPlayLabel(episodeCode(current),resumeMs,remainingLabel(playItem)) else availability ?: "暂无资源"
             GlassButton(label, { if(current != null && selected != null) onPlay(current,selected,resumeMs) else onRetry() },
-                Modifier.focusRequester(playButton).focusRequester(rememberInitialFocus(initialFocusKey ?: s.id)), glyph = Glyph.Play, label = "seriesPlay:$initialFocusKey")
+                Modifier.focusRequester(playButton), glyph = Glyph.Play, label = "seriesPlay:$initialFocusKey")
             if(current != null && selected != null && resumeMs > 0) GlassButton("从头播放", { onPlay(current,selected,0) })
             // Then the icon buttons in their fixed order (ui-spec §2.15); unavailable ones stay in place, dimmed.
             ActionDivider()

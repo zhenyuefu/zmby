@@ -4,8 +4,10 @@ import app.zmby.catalog.episodeProviderId
 import app.zmby.data.ServerItem
 import app.zmby.emby.BaseItemDto
 import app.zmby.store.EpisodeMappingRule
+import kotlinx.serialization.Serializable
 
 /** A season and episode number, after the local season mapping. */
+@Serializable
 data class Slot(val season: Int, val episode: Int) : Comparable<Slot> {
     override fun compareTo(other: Slot): Int = compareValuesBy(this, other, Slot::season, Slot::episode)
 }
@@ -35,6 +37,7 @@ enum class WatchState {
 }
 
 /** 剧集整体进度: [season] null for the whole series; [segments] per episode (0–1 filled) up to 30 episodes. */
+@Serializable
 data class EpisodeBar(val season: Int?, val total: Int, val watched: Int, val fraction: Float, val segments: List<Float>?)
 
 /**
@@ -42,6 +45,7 @@ data class EpisodeBar(val season: Int?, val total: Int, val watched: Int, val fr
  * server holding the current progress; [alternates] are the same episode or film on other
  * servers. [resumePoints] are the part-watched records 移除 clears, each on its own server.
  */
+@Serializable
 data class WatchCard(
     val key: String,
     val series: Boolean,
@@ -138,7 +142,7 @@ object WatchingMerge {
             val work = seriesIds(source, seriesId)["tmdb"]?.let { "tmdb:tv:$it" }
             val ref = ServerItem(source.server, item)
             val rule = rules.firstOrNull { work != null && it.applies(work, ref) } ?: return Slot(s, e)
-            // A rule for one file points at a catalogue episode this merge cannot see: that episode stays on its own.
+            // A file-specific mapping has no local slot here. Keep the file as an exact playback target.
             if (rule.itemId != null) return null
             return Slot(rule.targetSeason, e + rule.offset)
         }
@@ -148,7 +152,7 @@ object WatchingMerge {
             if (type == "Series" || type == "Season" || item.isFolder) return
             val seriesId = item.seriesId?.takeIf { type == "Episode" }
             val slot = if (seriesId != null) slotOf(source, item) else null
-            val node = if (seriesId != null && slot != null) Node(source.server, seriesId, series = true) else Node(source.server, item.id, series = false)
+            val node = if (seriesId != null) Node(source.server, seriesId, series = true) else Node(source.server, item.id, series = false)
             if (node !in ids) ids[node] = if (node.series) seriesIds(source, seriesId!!) else if (type == "Movie") externalIds(item) else emptyMap()
             events.getOrPut(node) { mutableListOf() } += Event(source.server, source.order, item, kind, time(item.userData?.lastPlayedDate), slot, fromDirectory)
         }
@@ -173,16 +177,29 @@ object WatchingMerge {
         }
 
         val groups = group(ids.keys.toList(), ids, orderOf)
-            .flatMap { g -> if (g.nodes.size > 1 && g.nodes.first().series && episodesConflict(g.nodes.flatMap { events[it].orEmpty() })) g.split() else listOf(g) }
         val cards = groups.mapNotNull { group ->
             val g = group.nodes
             val key = groupKey(group, ids)
             val raw = g.flatMap { events[it].orEmpty() }
             val all = dedupe(raw)
             val series = g.filter { it.series }.mapNotNull { n -> sources.firstOrNull { it.server == n.server }?.series?.get(n.id) }
-            // The episode list before deduplication: an episode also in NextUp is still part of it.
-            val directory = raw.filter { it.fromDirectory }.mapNotNull { it.slot }.toSortedSet()
-            if (g.first().series) seriesCard(key, all, directory, series, orderOf, now) else filmCard(key, all, orderOf)
+            if (!g.first().series) return@mapNotNull filmCard(key, all, orderOf)
+            // A contradictory episode number cannot invalidate a confirmed *series* identity.
+            // Use the most recently watched copy's timeline when numbering differs. Alt-play
+            // and the progress bar must then come from that timeline alone.
+            val showIds = g.flatMap { ids[it].orEmpty().entries }.associate { it.key to it.value }
+            if (all.none { !it.fromDirectory && it.kind != Kind.Finished }) return@mapNotNull null
+            val owner = if (g.size > 1 && episodesConflict(all, showIds)) {
+                (all.filter { it.kind != Kind.Hint }.maxWithOrNull(newest) ?: all.maxWith(newest)).server
+            } else null
+            val timeline = if (owner == null) all else all.filter { it.server == owner }
+            val directory = raw.asSequence().filter { it.fromDirectory && (owner == null || it.server == owner) }
+                .mapNotNull { it.slot }.toSortedSet()
+            val card = seriesCard(key, timeline, directory, series, orderOf, now) ?: return@mapNotNull null
+            if (owner == null) card else card.copy(
+                servers = servers(all, orderOf),
+                resumePoints = all.filter { it.kind == Kind.Progress }.map { it.ref }.distinctBy { it.key },
+            )
         }
         return cards
             .filter { c -> includeNext || c.state == WatchState.Resume }
@@ -211,8 +228,6 @@ object WatchingMerge {
 
     private fun seriesCard(key: String, all: List<Event>, directory: java.util.SortedSet<Slot>, series: List<BaseItemDto>, orderOf: Map<String, Int>, now: Long): WatchCard? {
         val fromLists = all.filter { !it.fromDirectory }
-        // A series needs something current: a part-watched episode or a server's 下一集.
-        if (fromLists.none { it.kind == Kind.Progress || it.kind == Kind.Hint }) return null
         val latest = all.filter { it.kind != Kind.Hint }.maxWithOrNull(newest)
         val watched = all.filter { it.kind == Kind.Finished }.mapNotNull { it.slot }.toSet()
         val resumePoints = all.filter { it.kind == Kind.Progress }.map { it.ref }.distinctBy { it.key }
@@ -237,6 +252,14 @@ object WatchingMerge {
 
         if (latest != null && latest.kind == Kind.Progress) {
             return card(WatchState.Resume, latest, latest.slot, latest.positionMs, fraction(latest.item))
+        }
+        // Without the last episode's number, only that server's own NextUp identifies a successor.
+        if (latest != null && latest.slot == null || latest == null && fromLists.none { it.slot != null }) {
+            val hint = fromLists.filter { it.kind == Kind.Hint && (latest == null || it.server == latest.server) }.maxWithOrNull(newest)
+            val shown = hint ?: latest ?: return null
+            val available = hint != null && hint.item.locationType != "Virtual" && (time(hint.item.premiereDate) ?: 0L) <= now
+            return card(if (available) WatchState.Next else WatchState.Waiting, shown, null, 0, 0f,
+                airDate = hint?.item?.premiereDate, target = hint?.ref?.takeIf { available })
         }
         val after = latest?.slot
         val hints = all.filter { it.kind == Kind.Hint && !it.fromDirectory }.mapNotNull { it.slot }
@@ -305,10 +328,10 @@ object WatchingMerge {
     }
 
     /** Two servers' episodes at the same number with different episode IDs: the numbering is not shared. */
-    private fun episodesConflict(events: List<Event>): Boolean =
+    private fun episodesConflict(events: List<Event>, showIds: Map<String, String>): Boolean =
         events.filter { it.slot != null }.groupBy { it.slot }.values.any { same ->
             same.map { it.server }.distinct().size > 1 && listOf("tmdb", "imdb", "tvdb").any { p ->
-                same.mapNotNull { e -> episodeProviderId(e.item, p)?.lowercase()?.let { e.server to it } }.distinct()
+                same.mapNotNull { e -> episodeProviderId(e.item, p)?.lowercase()?.takeUnless { it == showIds[p] }?.let { e.server to it } }.distinct()
                     .groupBy({ it.second }, { it.first }).size > 1
             }
         }

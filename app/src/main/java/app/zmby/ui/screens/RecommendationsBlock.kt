@@ -1,6 +1,9 @@
 package app.zmby.ui.screens
 
-import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.flow.first
+import androidx.compose.runtime.key
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.State
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -52,7 +55,6 @@ import app.zmby.ui.open
 import app.zmby.zmby
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 /** Each server's Similar answer is kept across restarts too (统一数据层 ③). */
@@ -64,12 +66,20 @@ private val SIMILAR_PERSIST = Persist(FanOut.KIND_SIMILAR, ListSerializer(BaseIt
  * recommendations, merged by [RecommendationMerge] and stored again. Null until something is known.
  */
 @Composable
-internal fun rememberRecommendations(workKey: String, copies: List<ServerItem>, tmdb: CatalogId?, refresh: Int): List<Recommendation>? {
+internal fun rememberRecommendations(workKey: String, copies: List<ServerItem>, tmdb: CatalogId?, refresh: Int): State<List<Recommendation>?> {
+    val result = remember(workKey) { mutableStateOf<List<Recommendation>?>(null) }
+    LoadRecommendations(workKey, copies, tmdb, refresh, result)
+    return result
+}
+
+@Composable
+private fun LoadRecommendations(workKey: String, copies: List<ServerItem>, tmdb: CatalogId?, refresh: Int,
+    result: MutableState<List<Recommendation>?>) {
     val app = LocalContext.current.zmby
     val token by app.settings.tmdbToken.flow.collectAsStateWithLifecycle()
     val sourceRows by app.sources.rows.collectAsStateWithLifecycle()
     val servers by app.registry.lineup.collectAsStateWithLifecycle()
-    var recs by remember(workKey) { mutableStateOf<List<Recommendation>?>(null) }
+    var recs by result
     LaunchedEffect(workKey) {
         app.catalog.storedRecommendations(workKey)?.let { stored -> if (recs == null) recs = stored.items }
     }
@@ -77,42 +87,50 @@ internal fun rememberRecommendations(workKey: String, copies: List<ServerItem>, 
     val allowed = remember(sourceRows, servers) { app.sources.servers(SourceFeature.Aggregate).toSet() }
     val asked = copies.filter { it.server != "catalog" }.distinctBy { it.server }
         .filter { it.server in allowed || it == copies.firstOrNull() }
-    val askedKey = asked.joinToString { it.key }
-    LaunchedEffect(workKey, askedKey, tmdb?.key, token, refresh) {
-        // Copies come in as servers answer the version lookup: ask once they have settled.
-        delay(800)
-        // 资源聚合's order (统一数据层 · 每项来源的优先级).
-        val order = app.sources.order(SourceFeature.Aggregate)
-        // Each server's answer is kept six hours (performance plan RN ⑤): copies arriving later only
-        // add the servers not asked yet, and coming back to the page asks nobody again.
-        val itemOf = asked.associate { it.server to it.item.id }
-        val answers = app.fanOut.run(asked.map { it.server }, FanOut.LIST_TIMEOUT_MS, share = "similar", cacheMs = FanOut.RESOURCE_CACHE_MS,
-            persist = SIMILAR_PERSIST,
-            context = { server -> itemOf[server] }) { server -> app.library.similar(server, itemOf.getValue(server)) }.toList()
-        answers.filterIsInstance<Outcome.Failed>().forEach { ZLog.d("Recs", "Similar from ${app.registry.get(it.server)?.name}: ${it.error.message}") }
-        val lists = answers.filterIsInstance<Outcome.Ok<List<app.zmby.emby.BaseItemDto>>>().sortedBy { order[it.server] ?: Int.MAX_VALUE }.map { it.server to it.value }
-        val fromTmdb = if (tmdb == null || token.isBlank()) emptyList() else try {
-            app.catalog.recommendations(tmdb)
-        } catch (e: CancellationException) { throw e } catch (e: Exception) {
-            ZLog.d("Recs", "TMDB recommendations: ${e.message}"); emptyList()
-        }
-        // Nothing answered: keep what is shown (the stored list) rather than clearing it.
-        if (lists.isEmpty() && fromTmdb.isEmpty() && answers.none { it is Outcome.Ok }) return@LaunchedEffect
-        val exclude = buildSet {
-            add(workKey)
-            copies.forEach { c ->
-                add(Keys.local(c.server, c.item))
-                RecommendationMerge.key(c.item)?.let(::add)
+    // A new copy joins the existing requests; a slow server only delays its own recommendations.
+    val answers = asked.map { copy -> key(workKey, copy.key, refresh) {
+        val answer by produceState<Outcome<List<BaseItemDto>>?>(null) {
+            value = withContext(Dispatchers.IO) {
+                app.fanOut.run(listOf(copy.server), FanOut.LIST_TIMEOUT_MS, share = "similar",
+                    cacheMs = FanOut.RESOURCE_CACHE_MS, persist = SIMILAR_PERSIST, context = { copy.item.id }) {
+                    app.library.similar(copy.server, copy.item.id)
+                }.first()
             }
-            tmdb?.let { add("${if (it.kind == "movie") "movie" else "series"}:${it.source}:${it.id}") }
         }
-        val merged = withContext(Dispatchers.Default) { RecommendationMerge.merge(lists, fromTmdb, exclude) }
-        recs = merged
-        try {
-            app.catalog.storeRecommendations(workKey, StoredRecommendations(merged, System.currentTimeMillis()))
-        } catch (e: CancellationException) { throw e } catch (e: Exception) { ZLog.w("Recs", "not stored: ${e.message}") }
+        answer
+    } }
+    val fromTmdb by key(tmdb, token, refresh) {
+        produceState<Result<List<app.zmby.catalog.CatalogWork>>?>(null) {
+            value = if (tmdb == null || token.isBlank()) Result.success(emptyList()) else try {
+                Result.success(app.catalog.recommendations(tmdb))
+            } catch (e: CancellationException) { throw e } catch (e: Exception) { Result.failure(e) }
+        }
     }
-    return recs
+    LaunchedEffect(workKey, answers, fromTmdb, sourceRows, servers) {
+        val complete = answers.none { it == null } && fromTmdb != null
+        val merged = withContext(Dispatchers.Default) {
+            val order = app.sources.order(SourceFeature.Aggregate)
+            val lists = answers.filterIsInstance<Outcome.Ok<List<BaseItemDto>>>().sortedBy { order[it.server] ?: Int.MAX_VALUE }
+                .map { it.server to it.value }
+            val catalog = fromTmdb?.getOrNull().orEmpty()
+            if (lists.isEmpty() && catalog.isEmpty()) return@withContext null
+            val exclude = buildSet {
+                add(workKey)
+                copies.forEach { c ->
+                    add(Keys.local(c.server, c.item))
+                    RecommendationMerge.key(c.item)?.let(::add)
+                }
+                tmdb?.let { add("${if (it.kind == "movie") "movie" else "series"}:${it.source}:${it.id}") }
+            }
+            RecommendationMerge.merge(lists, catalog, exclude)
+        } ?: return@LaunchedEffect
+        if (merged.isNotEmpty() || complete) recs = merged
+        if (complete && answers.all { it is Outcome.Ok } && fromTmdb?.isSuccess == true) {
+            try {
+                app.catalog.storeRecommendations(workKey, StoredRecommendations(merged, System.currentTimeMillis()))
+            } catch (e: CancellationException) { throw e } catch (e: Exception) { ZLog.w("Recs", "not stored: ${e.message}") }
+        }
+    }
 }
 
 /** The poster of a recommendation: the first copy's, else the TMDB entry's (fetched once in full). */

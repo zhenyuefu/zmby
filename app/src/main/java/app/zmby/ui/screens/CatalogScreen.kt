@@ -131,8 +131,8 @@ fun CatalogPersonScreen(nav: Nav, source: String, id: String) {
 fun CatalogRouteScreen(nav: Nav, route: Route.Catalog) {
     val server = route.fallbackServer ?: "catalog"
     val id = route.fallbackId ?: route.ref.key
-    if (route.ref.kind == "tv") SeriesScreen(nav, server, id, provider = route.ref)
-    else DetailScreen(nav, server, id, provider = route.ref)
+    if (route.ref.kind == "tv") SeriesScreen(nav, server, id, provider = route.ref, seed = route.seed)
+    else DetailScreen(nav, server, id, provider = route.ref, seed = route.seed)
 }
 
 /** The first response from the selected server, before a catalogue identity can be resolved. */
@@ -175,5 +175,5 @@ private fun CatalogPoster(nav: Nav, brief: CatalogWork, fallback: ServerItem?, m
             catch (e: CancellationException) { throw e } catch (_: Exception) { }
         }
     }
-    PosterCard2x3(full.poster, full.title, { nav.go(Route.Catalog(full.ref, fallback?.server, fallback?.item?.id)) }, subtitle = full.year?.toString(), focusKey = "catalog:${full.ref.key}", modifier = modifier)
+    PosterCard2x3(full.poster, full.title, { nav.go(Route.Catalog(full.ref, fallback?.server, fallback?.item?.id, seed = fallback?.item ?: full.cardRef().item)) }, subtitle = full.year?.toString(), focusKey = "catalog:${full.ref.key}", modifier = modifier)
 }

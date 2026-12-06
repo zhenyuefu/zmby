@@ -1,5 +1,6 @@
 package app.zmby.ui
 
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.currentCompositeKeyHashCode
 import androidx.compose.runtime.getValue
@@ -38,6 +39,7 @@ inline fun <reified VM : ViewModel> screenModel(key: String? = null, crossinline
 class FocusMemory {
     /** focusKey of the element focused last on this screen. */
     var lastKey: String? = null
+    internal var focusedTarget: Pair<String, FocusRequester>? = null
 
     /** Set when the user returns to the screen; cleared once [lastKey] has focus again or restore gave up. */
     var restorePending by mutableStateOf(false)

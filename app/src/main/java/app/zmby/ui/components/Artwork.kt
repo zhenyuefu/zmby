@@ -2,7 +2,6 @@ package app.zmby.ui.components
 
 import app.zmby.TraceRecomposition
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -16,12 +15,22 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.runtime.State
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.composed
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
@@ -113,17 +122,34 @@ private fun CardFrame(
     restingShadow: Dp = 0.dp,
     art: @Composable BoxScope.() -> Unit,
 ) {
-    val shape = RoundedCornerShape(22.dp)
-    Focusable(onClick, modifier.width(width), shape = shape, origin = TransformOrigin(0f, 0f), outline = 0.dp, shadow = 0.dp, onFocus = onFocus, label = label, focusKey = focusKey) { focused ->
+    val cardShape = RoundedCornerShape(22.dp)
+    val focused = remember { mutableStateOf(false) }
+    val input = Modifier.rememberFocusInput(focused, onClick, onFocus, label, focusKey)
+    Box(modifier.width(width).cardScale(focused).then(input)) {
         Column {
             Box(
                 Modifier
                     .width(width)
                     .height(height)
-                    // A faded card would show its shadow through the artwork.
-                    .then(if (focused && dim >= 1f) Modifier.shadow(40.dp, shape, clip = false, ambientColor = Color.Black.copy(alpha = 0.7f), spotColor = Color.Black.copy(alpha = 0.7f)) else if (restingShadow > 0.dp && dim >= 1f) Modifier.shadow(restingShadow, shape, clip = false, ambientColor = Color.Black.copy(alpha = 0.35f), spotColor = Color.Black.copy(alpha = 0.35f)) else Modifier)
-                    .clip(shape)
-                    .then(if (focused) Modifier.border(4.dp, Z.focusFill, shape) else Modifier),
+                    .graphicsLayer {
+                        shape = cardShape
+                        clip = true
+                        val raised = focused.value
+                        shadowElevation = if (dim < 1f) 0f else if (raised) 40.dp.toPx() else restingShadow.toPx()
+                        ambientShadowColor = Color.Black.copy(alpha = if (raised) 0.7f else 0.35f)
+                        spotShadowColor = ambientShadowColor
+                    }
+                    .drawWithCache {
+                        val stroke = 4.dp.toPx()
+                        val inset = Offset(stroke / 2, stroke / 2)
+                        val bounds = Size((size.width - stroke).coerceAtLeast(0f), (size.height - stroke).coerceAtLeast(0f))
+                        val corner = CornerRadius(22.dp.toPx() - stroke / 2)
+                        val pen = Stroke(stroke)
+                        onDrawWithContent {
+                            drawContent()
+                            if (focused.value) drawRoundRect(Z.focusFill, inset, bounds, corner, style = pen)
+                        }
+                    },
             ) {
                 // Chips sit on the card's own artwork, not on the page backdrop: plain glass, without
                 // the backdrop slice and the per-chip position callback it needs on every scroll frame.
@@ -133,6 +159,16 @@ private fun CardFrame(
             }
             Box(Modifier.padding(top = 14.dp).then(if (dim >= 1f) Modifier else Modifier.graphicsLayer { alpha = dim })) { caption() }
         }
+    }
+}
+
+/** Only the layer retargets its scale when the remote moves. The poster and caption keep their composition. */
+private fun Modifier.cardScale(focused: State<Boolean>): Modifier = composed {
+    val scale = animateFloatAsState(if (focused.value) 1.08f else 1f, tween(150), label = "card-focus")
+    graphicsLayer {
+        scaleX = scale.value
+        scaleY = scale.value
+        transformOrigin = TransformOrigin(0f, 0f)
     }
 }
 

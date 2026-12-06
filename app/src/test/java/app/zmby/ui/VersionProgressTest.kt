@@ -12,6 +12,10 @@ import app.zmby.playback.PlaybackSelection
 import app.zmby.playback.SavedPlayback
 import app.zmby.playback.TrackChoice
 import app.zmby.ui.screens.Version
+import app.zmby.ui.screens.EpisodeSelection
+import app.zmby.ui.screens.EpisodeView
+import app.zmby.ui.screens.VersionProgress
+import app.zmby.ui.screens.VersionsState
 import app.zmby.ui.screens.playbackDefault
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -42,6 +46,21 @@ class VersionProgressTest {
     private fun version(server: String, item: String, source: String = "$item-s", minutes: Long = 0, played: Boolean = false, at: String? = null) =
         Version(server(server, 0), BaseItemDto(id = item, name = "沙丘2", type = "Movie", runTimeTicks = runtime,
             userData = UserItemData(playbackPositionTicks = msToTicks(minutes * 60_000), played = played, lastPlayedDate = at)), MediaSourceInfo(source))
+
+    @Test fun previewOnlyChangesTheSummaryUntilAVersionIsPicked() {
+        val selected = version("a", "film", "same-source-id")
+        val preview = version("b", "film", "same-source-id")
+        val view = EpisodeView(null, VersionsState(emptyList(), 0, selected),
+            VersionProgress(listOf(selected, preview), selected))
+        val selection = EpisodeSelection()
+        selection.preview(null, preview)
+        assertEquals(preview, selection.summaryVersion(view, selected))
+        assertEquals(selected, selection.selected(view))
+        selection.preview(null, null)
+        assertEquals(selected, selection.summaryVersion(view, selected))
+        selection.pick(null, preview)
+        assertEquals(preview, selection.selected(view))
+    }
 
     private fun memory(v: Version, at: String) =
         SavedPlayback(v.server.id, v.item.id, PlaybackSelection.capture(v.source, TrackChoice())!!, java.time.Instant.parse(at).toEpochMilli())

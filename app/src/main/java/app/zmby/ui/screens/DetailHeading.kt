@@ -2,7 +2,7 @@ package app.zmby.ui.screens
 
 import app.zmby.zmby
 
-import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -38,19 +38,20 @@ internal fun detailHeadingFrame(scroll: Float, titleWidth: Float, titleHeight: F
 }
 
 @Stable
-internal class DetailHeadingState(val scroll: ScrollState, val density: Float, val gap: Float) {
+internal class DetailHeadingState(val scroll: LazyListState, val density: Float, val gap: Float) {
     var titleSize by mutableStateOf(IntSize.Zero)
     val titleHeight: Float get() = if (titleSize.height > 0) titleSize.height / density else 150f
+    private val scrollDp: Float get() = if (scroll.firstVisibleItemIndex == 0) scroll.firstVisibleItemScrollOffset / density else 600f
     private val frameState = derivedStateOf {
-        detailHeadingFrame(scroll.value / density,
+        detailHeadingFrame(scrollDp,
             if (titleSize.width > 0) titleSize.width / density else 520f, titleHeight, gap)
     }
     val frame: DetailHeadingFrame get() = frameState.value
-    val backdropProgress: Float get() = (scroll.value / density / 600f).coerceIn(0f, 1f)
+    val backdropProgress: Float get() = (scrollDp / 600f).coerceIn(0f, 1f)
 }
 
 @Composable
-internal fun rememberDetailHeading(scroll: ScrollState, gap: Float): DetailHeadingState {
+internal fun rememberDetailHeading(scroll: LazyListState, gap: Float): DetailHeadingState {
     val density = LocalDensity.current.density
     return remember(scroll, density, gap) { DetailHeadingState(scroll, density, gap) }
 }
@@ -87,7 +88,7 @@ internal fun CompactHeader(heading: DetailHeadingState, display: DetailDisplay, 
         Box(Modifier.fillMaxWidth().height(140.dp)
             .detailTopGlass { heading.frame.progress })
         Box(Modifier.padding(start = 80.dp)) {
-            TitleLogo(display.logo, display.title, maxWidth = 520.dp, maxHeight = 150.dp,
+            TitleLogo(display.logo, display.title, preferredLogoUrl = display.preferredLogo, maxWidth = 520.dp, maxHeight = 150.dp,
                 modifier = Modifier.widthIn(max = 860.dp).heightIn(max = 150.dp)
                     .onSizeChanged { heading.titleSize = it }
                     .graphicsLayer {

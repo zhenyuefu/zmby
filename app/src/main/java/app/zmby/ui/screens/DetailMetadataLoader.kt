@@ -3,63 +3,49 @@ package app.zmby.ui.screens
 import app.zmby.catalog.CatalogId
 import app.zmby.catalog.CatalogWork
 import app.zmby.emby.BaseItemDto
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 
 data class DetailMetadata(val work: CatalogWork? = null, val fallbackReady: Boolean = false, val error: String? = null, val identity: CatalogWork? = null)
 
-/** A list's external ID starts the provider immediately; full server metadata is a fallback only. */
+/** A server refresh and a known catalogue identity can make progress independently. */
 class DetailMetadataLoader(
     private val seed: suspend () -> BaseItemDto?,
-    private val identity: suspend () -> BaseItemDto?,
     private val serverDetail: suspend () -> BaseItemDto,
     private val resolve: suspend (BaseItemDto) -> CatalogId?,
     private val cached: suspend (CatalogId) -> CatalogWork?,
-    private val fetch: suspend (CatalogId) -> CatalogWork,
+    private val fetch: suspend (CatalogId, (CatalogWork) -> Unit) -> CatalogWork,
+    private val enabled: (CatalogId) -> Boolean = { true },
 ) {
     suspend fun load(provider: CatalogId?, hasServer: Boolean, resourceOnly: Boolean = false, publish: (DetailMetadata) -> Unit) = coroutineScope {
-        suspend fun resolved(item: BaseItemDto): CatalogId? = try { resolve(item) }
-        catch (e: CancellationException) { throw e } catch (_: Exception) { null }
-        var local = seed()
-        var ref = provider
-        try {
-            if (!resourceOnly && ref == null) {
-                ref = local?.takeIf { it.providerIds.isNotEmpty() }?.let { resolved(it) }
-                if (ref == null && hasServer && local?.providerIds.isNullOrEmpty()) {
-                    val ids = try { identity() } catch(e: CancellationException) { throw e } catch(_: Exception) { null }
-                    if (ids != null) {
-                        local = local?.copy(providerIds = ids.providerIds) ?: ids
-                        if (ids.providerIds.isNotEmpty()) ref = resolved(local!!)
-                    }
-                }
-            }
-            if (ref != null) {
-                val identityWork = CatalogWork(ref, local?.name.orEmpty(), ids = (local?.providerIds.orEmpty() + (ref.source to ref.id)))
-                publish(DetailMetadata(identity = identityWork))
-                var work = cached(ref)
-                if (work != null) publish(DetailMetadata(work))
-                val delayedFallback = launch {
-                    delay(350)
-                    if (work == null && local != null) publish(DetailMetadata(fallbackReady = true))
-                }
-                try {
-                    work = fetch(ref)
-                    publish(DetailMetadata(work))
+        val full = if (hasServer) async { available { serverDetail() } } else null
+        val local = if (hasServer && provider == null && !resourceOnly) available { seed() } else null
+        val initialId = if (resourceOnly) null else provider ?: local?.takeIf { it.providerIds.isNotEmpty() }?.let { available { resolve(it) } }
+        val id = initialId ?: if (resourceOnly) null else full?.await()?.let { available { resolve(it) } }
+        if (id != null) {
+            publish(DetailMetadata(identity = CatalogWork(id, local?.name.orEmpty(), ids = local?.providerIds.orEmpty() + (id.source to id.id))))
+            if (enabled(id)) {
+                val saved = available { cached(id) }
+                saved?.let { publish(DetailMetadata(work = it)) }
+                val fresh = available { fetch(id) { publish(DetailMetadata(work = it)) } }
+                if (fresh != null) {
+                    publish(DetailMetadata(work = fresh))
                     return@coroutineScope
-                } catch (e: CancellationException) { throw e }
-                catch (e: Exception) { if (work != null) return@coroutineScope }
-                finally { delayedFallback.cancelAndJoin() }
-            }
-            if (hasServer) {
-                publish(DetailMetadata(fallbackReady = local != null))
-                val full = serverDetail()
-                local = full
-                publish(DetailMetadata(fallbackReady = true))
-                if (!resourceOnly && ref == null) resolved(full)?.let { id ->
-                    cached(id)?.let { publish(DetailMetadata(it)) }
-                    publish(DetailMetadata(fetch(id)))
                 }
-            } else publish(DetailMetadata(error = "暂时无法获取影片资料，请重试"))
-        } catch (e: CancellationException) { throw e }
-        catch (_: Exception) { publish(DetailMetadata(fallbackReady = local != null, error = "暂时无法获取资料，请重试")) }
+                if (saved != null) return@coroutineScope
+            }
+        }
+        val serverItem = full?.await() ?: local
+        publish(DetailMetadata(fallbackReady = hasServer,
+            error = if (serverItem == null) "暂时无法获取资料，请重试" else null))
+    }
+
+    private suspend fun <T> available(block: suspend () -> T): T? = try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
     }
 }

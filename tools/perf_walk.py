@@ -15,6 +15,7 @@ Java process that competes with the app, see the emulator guide):
 
 - `--input monkey` (default): `monkey --port` on the device, one process for the whole run; works on
   emulators without a window, which have no writable input device;
+- `--input cmd`: send Android key events with the input service in one shell on recent emulators;
 - `--input /dev/input/eventN`: `sendevent` to a writable virtual input device (the Z9X 8K's
   `Android Virtual input`); the whole sequence runs in one `adb shell`.
 
@@ -85,6 +86,14 @@ SCENARIOS = {
     "home-idle": ("cold", "wait:10000", "wait:60000", 0, "requests while idle on home (hero rotation)"),
 }
 ORDER = list(SCENARIOS)
+
+# Explicit scenarios: start on the first card of 首页 › 在看, or on a detail header's play control.
+SCENARIOS["home-focus-burst"] = ("warm", "", ("RIGHT@90 RIGHT@90 LEFT@90 LEFT@90 DOWN@90 RIGHT@90 RIGHT@90 LEFT@90 UP@90 RIGHT@90 LEFT@90 LEFT@90 " * 3).strip(), 300, "rapid card navigation and reversals from the first watching card")
+SCENARIOS["home-poster-sweep"] = ("warm", "", "RIGHT*12@70 LEFT*12@70", 300, "traverse a long home poster row and return to its first card")
+SCENARIOS["detail-focus-burst"] = ("warm", "", ("DOWN@90 DOWN@90 UP@90 DOWN@90 UP@90 UP@90 " * 3).strip(), 300, "rapid section transitions and reversals from the play control")
+
+SCENARIOS["detail-collapsed-toggle"] = ("warm", "", ("DOWN@480 UP@480 " * 6).strip(), 300, "from a mock version with a single tile in its card, alternate with the first audio row")
+
 
 # Z9X 8K with its own servers (not mock data): detail and series pages are reached from the first
 # 电影 / 剧集 grid posters, never by OK on 在看 (which may start playback). Run with `box-` names.
@@ -202,9 +211,13 @@ class Device:
                 if st[0] == "wait":
                     lines.append(f"sleep {st[1] / 1000:.3f}")
                     continue
+                if self.input == "cmd":
+                    lines.extend([f"cmd input keyevent {ANDROID[st[1]]}", f"sleep {st[2] / 1000:.3f}"])
+                    continue
                 c = LINUX[st[1]]
                 lines += [f"sendevent {dev} 1 {c} 1", f"sendevent {dev} 0 0 0", f"sendevent {dev} 1 {c} 0", f"sendevent {dev} 0 0 0", f"sleep {st[2] / 1000:.3f}"]
-            self.shell("; ".join(lines), timeout=600)
+            separator = " && " if self.input == "cmd" else "; "
+            self.shell(separator.join(lines), timeout=600)
 
     def close(self):
         if self.monkey is not None:
@@ -337,7 +350,17 @@ def run_scenario(dev, name, mock, shots=None):
     log = dev.perf_log()
     after = totals(log)
     recomposed = {k: v - before.get(k, 0) for k, v in after.items() if v - before.get(k, 0) > 0}
-    events = [ln.split(": ", 1)[-1] for ln in log[log_from:] if "after back" in ln or "frames over" in ln]
+    events = [ln.split(": ", 1)[-1] for ln in log[log_from:] if "after back" in ln or "frames over" in ln or "ms after entry" in ln]
+    for field, event in (("key_to_focus_acquired_ms", "focus acquired"),
+                         ("key_to_focus_commit_ms", "focus frame committed"),
+                         ("key_to_first_feedback_ms", "first feedback committed")):
+        samples = sorted(int(m.group(1)) for line in log[log_from:]
+                         if (m := re.search(rf"{event} (\d+) ms after key", line)))
+        if samples:
+            frames[field] = {
+                **{f"p{p}": samples[(len(samples) * p + 99) // 100 - 1] for p in (50, 95, 99)},
+                "max": samples[-1], "samples": len(samples),
+            }
     if shots:
         dev.screenshot(f"{shots}/{name}.png")
     return {"frames": frames, "recomposed": dict(sorted(recomposed.items(), key=lambda x: -x[1])), "events": events}
@@ -346,7 +369,7 @@ def run_scenario(dev, name, mock, shots=None):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--serial", default="emulator-5582")
-    ap.add_argument("--input", default="monkey", help="monkey, or a writable /dev/input/eventN for sendevent")
+    ap.add_argument("--input", default="monkey", help="monkey, cmd, or a writable /dev/input/eventN for sendevent")
     ap.add_argument("--mock", help="mock base URL for scenario marks, e.g. http://127.0.0.1:8096")
     ap.add_argument("--out", help="write results as JSON to this file")
     ap.add_argument("--shots", help="save a screenshot at the end of each scenario in this directory")
@@ -377,6 +400,9 @@ def main():
             f = r["frames"]
             print(f"== {name}: {f['frames']} frames, janky {f['janky_pct']}%, p50/p90/p99 {f['p50']}/{f['p90']}/{f['p99']} ms, >33 ms {f['over33']}")
             print("   recomposed: " + (" ".join(f"{k}={v}" for k, v in r["recomposed"].items()) or "-"))
+            feedback = f.get("key_to_focus_commit_ms")
+            if feedback:
+                print(f"   key to focus frame commit: p50/p95/p99 {feedback['p50']}/{feedback['p95']}/{feedback['p99']} ms, max {feedback['max']} ms ({feedback['samples']} samples)")
             if f.get("phases"):
                 print("   phases p50/p90/max ms: " + "  ".join(f"{k} {'/'.join(map(str, v))}" for k, v in f["phases"].items() if v))
             for e in r["events"]:

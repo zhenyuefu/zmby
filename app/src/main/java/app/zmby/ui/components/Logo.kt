@@ -84,12 +84,27 @@ fun ZmbyLogo(modifier: Modifier = Modifier, markSize: Dp = 46.dp, wordSize: Int 
  * come from the server shows the text first.
  */
 @Composable
-fun TitleLogo(logoUrl: String?, title: String, maxWidth: Dp, maxHeight: Dp, modifier: Modifier = Modifier, compact: Boolean = false) {
+fun TitleLogo(logoUrl: String?, title: String, maxWidth: Dp, maxHeight: Dp, modifier: Modifier = Modifier, compact: Boolean = false, preferredLogoUrl: String? = null) {
     val context = LocalContext.current
     val loader = context.imageLoader
     val density = LocalDensity.current
     val w = with(density) { maxWidth.roundToPx() }
     val h = with(density) { maxHeight.roundToPx() }
+    // Keep the current title or server image until the requested language has actually decoded.
+    val preferred = androidx.compose.runtime.key(preferredLogoUrl, logoUrl, w, h) {
+        androidx.compose.runtime.produceState<androidx.compose.ui.graphics.ImageBitmap?>(null) {
+            if (preferredLogoUrl != null && preferredLogoUrl != logoUrl) {
+                val result = loader.execute(logoRequest(context, preferredLogoUrl, w, h))
+                value = (result.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.asImageBitmap()
+            }
+        }.value
+    }
+    if (preferred != null) {
+        Box(modifier, contentAlignment = Alignment.BottomStart) {
+            Image(remember(preferred) { BitmapPainter(preferred) }, title, Modifier.size(maxWidth, maxHeight), Alignment.BottomStart, ContentScale.Fit)
+        }
+        return
+    }
     val request = remember(logoUrl, w, h) { logoUrl?.let { logoRequest(context, it, w, h) } }
     val cached = remember(request) {
         if (logoUrl == null) null else loader.memoryCache?.get(logoCacheKey(logoUrl, w, h))?.bitmap?.asImageBitmap()

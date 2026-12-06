@@ -291,24 +291,29 @@ internal class SeriesPipeline(
     }
 
     init {
-        // The server's own seasons (no catalogue directory) and the episode the page opens on.
-        scope.launch {
-            combine(tick, resourceWork.map { it?.ref }.distinctUntilChanged(), resourceRetry, canonical.map { it != null }.distinctUntilChanged()) { _, _, _, _ -> }.collectLatest {
-                if (server == "catalog") return@collectLatest
-                anchor.value = episodeId?.let { source.storedItem(server, it) }
-                if (season.value < 0) anchor.value?.parentIndexNumber?.let { season.value = it }
-                if (canonical.value == null) try {
-                    serverSeasons.value = source.serverSeasons(server, seriesId)
-                    if (season.value < 0) season.value = serverSeasons.value.firstOrNull { (it.indexNumber ?: 0) > 0 }?.indexNumber ?: 0
-                    if (anchor.value == null) anchor.value = source.nextUp(server, seriesId)
-                    if (!anchorApplied.value && currentKey.value == null) anchor.value?.let { season.value = it.parentIndexNumber ?: season.value }
-                } catch (e: CancellationException) { throw e } catch (e: Exception) { transient(server, e) }
-                // With the catalogue's directory (also when its work came from the cache before anything
-                // else) the next to watch is still the server's: it is mapped to its catalogue episode below.
-                else if (anchor.value == null && !anchorApplied.value && currentKey.value == null) try {
-                    anchor.value = source.nextUp(server, seriesId)
-                } catch (e: CancellationException) { throw e } catch (e: Exception) { ZLog.w("Series", "next up unavailable: ${e.javaClass.simpleName}") }
+        // The opened episode and NextUp belong to this server. Catalogue arrivals cannot restart them.
+        if (server != "catalog") scope.launch {
+            combine(tick, resourceRetry) { refresh, retry -> refresh to retry }.collectLatest {
+                if (anchorApplied.value || currentKey.value != null) return@collectLatest
+                try {
+                    val opened = episodeId?.let { source.storedItem(server, it) } ?: source.nextUp(server, seriesId)
+                    if (!anchorApplied.value && currentKey.value == null) {
+                        if (canonical.value == null) opened?.parentIndexNumber?.let { season.value = it }
+                        anchor.value = opened
+                    }
+                } catch (e: CancellationException) { throw e } catch (e: Exception) {
+                    ZLog.w("Series", "next up unavailable: ${e.javaClass.simpleName}")
+                    if (FanOut.isTransient(e)) recoverable.update { (it + server).distinct() }
+                }
             }
+        }
+        if (server != "catalog") scope.launch {
+            combine(tick, resourceRetry, canonical.map { it == null }.distinctUntilChanged()) { _, _, needed -> needed }
+                .collectLatest { needed ->
+                    if (needed) try {
+                        serverSeasons.value = source.serverSeasons(server, seriesId)
+                    } catch (e: CancellationException) { throw e } catch (e: Exception) { transient(server, e) }
+                }
         }
         // A season to start on once the seasons are known (or when the catalogue lacks the chosen one).
         scope.launch {

@@ -1,6 +1,8 @@
 package app.zmby
 
 import androidx.core.content.edit
+import app.zmby.aggregate.HomeWatchingPreview
+import app.zmby.aggregate.watchAccounts
 import android.app.Application
 import android.content.Context
 import android.os.Build
@@ -365,11 +367,15 @@ class ZmbyApp : Application(), ImageLoaderFactory {
         appScope.launch(Dispatchers.Default) {
             kotlinx.coroutines.flow.combine(sources.rows, registry.lineup) { _, _ -> sources.metadata() }.collect { cardFaces.order = it }
         }
+        val watchingPreview = appScope.async(Dispatchers.IO) {
+            HomeWatchingPreview.read(store.db.repoCache(), registry.watchAccounts(sources.servers(SourceFeature.WatchHistory)),
+                settings.watchingIncludesNextUp.value)
+        }
         library.searchScope = { sources.servers(SourceFeature.Search) }
         favorites = Favorites(this, library, fanOut, appScope, store, inSource = { sources.enabled(SourceFeature.Favorites, it) })
         favorites.load()
         watchlist = Watchlist(library, store, store.watchlist.allFlow().stateIn(appScope))
-        homeLocalRows = app.zmby.ui.screens.HomeLocalRows(this)
+        homeLocalRows = app.zmby.ui.screens.HomeLocalRows(this, watchingPreview.await())
         val segmentHttp = app.zmby.segments.SegmentHttp(http, "zmby/${BuildConfigCompat.versionName(this)}")
         segments = app.zmby.segments.SegmentRepository(
             markers = store.sources,

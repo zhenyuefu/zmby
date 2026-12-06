@@ -5,39 +5,33 @@ import app.zmby.catalog.CatalogWork
 import app.zmby.data.ServerItem
 import app.zmby.data.SourceRules
 
-/**
- * The detail page's metadata field by field from 影片信息来源 in its order (统一数据层 ④): each
- * field takes the first source switched on there that has it. [catalogs] are the catalogue entries the
- * page loaded (the page's own TMDB or Bangumi work first, then the other catalogue's entry for the same
- * work when there is one), [copies] the servers' (the page's own copy first). With every source off, or
- * none having a field, the page's own copy and then its own catalogue work are used, so a page never
- * goes blank.
- */
+/** Server-backed headers keep populated server fields. Enabled catalogues fill gaps and supply cast. */
 internal object MetadataMerge {
     fun display(order: List<SourceRules.MetaSource>, canonical: CatalogWork?, copies: List<ServerItem>, server: (ServerItem) -> DetailDisplay): DetailDisplay =
         display(order, listOfNotNull(canonical), copies, server)
 
     fun display(order: List<SourceRules.MetaSource>, catalogs: List<CatalogWork>, copies: List<ServerItem>, server: (ServerItem) -> DetailDisplay): DetailDisplay {
         val byCatalog = catalogs.associateBy { it.ref.source }
-        val byServer = copies.groupBy { it.server }.mapValues { (_, list) -> list.first() }
-        val candidates = order.filter { it.enabled }.mapNotNull { m ->
-            if (m.catalog) byCatalog[m.key]?.display() else byServer[m.key]?.let(server)
-        }
-        val own = copies.firstOrNull()?.let(server)
-        val all = candidates + listOfNotNull(own, catalogs.firstOrNull()?.display())
+        val enabled = order.filter { it.enabled }
+        val byServer = copies.filter { it.server != "catalog" }.groupBy { it.server }.mapValues { it.value.first() }
+        val servers = enabled.mapNotNull { source -> byServer[source.key]?.let(server) }
+        val sources = enabled.mapNotNull { byCatalog[it.key] }
+        val own = copies.firstOrNull()?.takeUnless { it.server == "catalog" }?.let(server)
+        val all = servers + sources.map { it.display() } + listOfNotNull(own, catalogs.firstOrNull()?.takeIf { own == null }?.display())
         if (all.isEmpty()) return DetailDisplay("", null, emptyList(), null, null, null, false, null, null)
         fun <T> first(get: (DetailDisplay) -> T?): T? = all.firstNotNullOfOrNull { d -> get(d)?.takeUnless { it is String && it.isBlank() || it is List<*> && it.isEmpty() } }
         val rated = all.firstOrNull { it.rating != null && it.rating > 0 }
         return DetailDisplay(
-            title = first { it.title } ?: "",
+            title = first { it.title.takeUnless { title -> title == app.zmby.media.UNTITLED } } ?: all.first().title,
             overview = first { it.overview },
             genres = first { it.genres } ?: emptyList(),
             year = first { it.year },
-            runtimeMs = first { it.runtimeMs },
+            runtimeMs = first { it.runtimeMs?.takeIf { ms -> ms > 0 } },
             rating = rated?.rating,
             ratingTmdb = rated?.ratingTmdb ?: false,
             backdrop = first { it.backdrop },
-            logo = first { it.logo },
+            logo = if (own == null) first { it.logo } else (servers + own).firstNotNullOfOrNull { it.logo },
+            preferredLogo = sources.firstOrNull { it.ref.source == "tmdb" }?.preferredLogo,
         )
     }
 
@@ -49,18 +43,21 @@ internal object MetadataMerge {
     }
 
     /**
-     * 演职人员 by 影片信息来源: the first source switched on that has people (a catalogue's cast, a server
+     * 演职人员 first uses enabled TMDB credits, then the ordered sources with people (a catalogue's cast, a server
      * copy's People). Without one, the page's own catalogue work, then its own copy, as before.
      */
     fun cast(order: List<SourceRules.MetaSource>, catalogs: List<CatalogWork>, copies: List<ServerItem>): Cast {
         val byCatalog = catalogs.associateBy { it.ref.source }
         val byServer = copies.groupBy { it.server }.mapValues { (_, list) -> list.first() }
+        if (order.any { it.key == "tmdb" && it.enabled }) {
+            byCatalog["tmdb"]?.cast?.takeIf { it.isNotEmpty() }?.let { return Cast.Catalog(it) }
+        }
         for (m in order) {
             if (!m.enabled) continue
             if (m.catalog) byCatalog[m.key]?.cast?.takeIf { it.isNotEmpty() }?.let { return Cast.Catalog(it) }
             else byServer[m.key]?.takeIf { hasPeople(it) }?.let { return Cast.Server(it) }
         }
-        catalogs.firstOrNull()?.cast?.takeIf { it.isNotEmpty() }?.let { return Cast.Catalog(it) }
+        catalogs.firstOrNull()?.takeIf { copies.none { copy -> copy.server != "catalog" } }?.cast?.takeIf { it.isNotEmpty() }?.let { return Cast.Catalog(it) }
         return copies.firstOrNull()?.takeIf { hasPeople(it) }?.let { Cast.Server(it) } ?: Cast.None
     }
 

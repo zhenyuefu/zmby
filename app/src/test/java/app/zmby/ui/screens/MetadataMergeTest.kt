@@ -24,15 +24,15 @@ class MetadataMergeTest {
     private fun display(ref: ServerItem) = DetailDisplay(ref.item.name.orEmpty(), ref.item.overview, ref.item.genres, ref.item.productionYear, null, ref.item.communityRating, false, "${ref.server}-backdrop", null)
     private fun rows(vararg r: DataSourceRow) = r.associateBy { SourceRules.rowKey(it.feature, it.source) }
 
-    @Test fun `by default TMDB comes first and empty fields fall through to the servers in order`() {
+    @Test fun `server detail keeps populated fields and borrows missing fields from TMDB`() {
         val order = SourceRules.metadata(emptyMap(), registry.all)
         assertEquals(listOf("tmdb", "bangumi", "a", "b"), order.map { it.key })
         val d = MetadataMerge.display(order, tmdb, listOf(a, b), ::display)
-        assertEquals("沙丘2", d.title)
+        assertEquals("Dune 2", d.title)
         assertEquals("A 的简介", d.overview)
         assertEquals(listOf("科幻"), d.genres)
         assertEquals(8.1, d.rating)
-        assertEquals("tmdb-backdrop", d.backdrop)
+        assertEquals("a-backdrop", d.backdrop)
     }
 
     @Test fun `a server put first or TMDB switched off changes which source each field comes from`() {
@@ -61,11 +61,11 @@ class MetadataMergeTest {
     @Test fun `the other catalogue's entry fills the fields the page's own work leaves empty`() {
         val order = SourceRules.metadata(emptyMap(), registry.all)
         val d = MetadataMerge.display(order, listOf(tmdb, bangumi), listOf(a, b), ::display)
-        assertEquals("沙丘2", d.title)
-        assertEquals("Bangumi 的简介", d.overview)
-        assertEquals("tmdb-backdrop", d.backdrop)
+        assertEquals("Dune 2", d.title)
+        assertEquals("A 的简介", d.overview)
+        assertEquals("a-backdrop", d.backdrop)
         // A Bangumi page gets TMDB's backdrop when TMDB's entry is loaded.
-        val bgmPage = MetadataMerge.display(order, listOf(bangumi, tmdb), listOf(a), ::display)
+        val bgmPage = MetadataMerge.display(order, listOf(bangumi, tmdb), emptyList(), ::display)
         assertEquals("沙丘2", bgmPage.title)
         assertEquals("tmdb-backdrop", bgmPage.backdrop)
     }
@@ -79,6 +79,18 @@ class MetadataMergeTest {
         assertEquals(MetadataMerge.Cast.Server(withPeople), MetadataMerge.cast(noBgm, listOf(tmdb, bangumi), listOf(withPeople)))
         // Nothing anywhere.
         assertEquals(MetadataMerge.Cast.None, MetadataMerge.cast(order, listOf(tmdb), listOf(a)))
+    }
+
+    @Test fun `verified logo and TMDB credits can replace independently of server text and fallback logo`() {
+        val order = SourceRules.metadata(emptyMap(), registry.all)
+        val enriched = tmdb.copy(overview = "目录简介", logo = "original-logo", preferredLogo = "requested-logo", cast = bangumi.cast)
+        val result = MetadataMerge.display(order, enriched, listOf(withPeople)) { display(it).copy(logo = "server-logo") }
+        assertEquals("A 的简介", result.overview)
+        assertEquals("server-logo", result.logo)
+        assertEquals("requested-logo", result.preferredLogo)
+        assertEquals(MetadataMerge.Cast.Catalog(enriched.cast), MetadataMerge.cast(order.reversed(), listOf(enriched), listOf(withPeople)))
+        val oldCache = enriched.copy(preferredLogo = null)
+        assertEquals(null, MetadataMerge.display(order, oldCache, listOf(withPeople), ::display).preferredLogo)
     }
 
     @Test fun `the other catalogue is loaded only when it is on and may add something`() {

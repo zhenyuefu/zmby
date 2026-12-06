@@ -87,17 +87,45 @@ class WatchingMergeTest {
         assertEquals(2, cards.size)
         assertEquals(cards.size, cards.map { it.key }.toSet().size)
 
-        // Series agreeing on the show but not on the episode's own ID: kept apart too.
+        // Conflicting episode IDs restrict alternate playback, even on one confirmed show.
         val c = WatchSource("a", 0, resume = listOf(ep("a", "x", 3, played = "2026-10-20T10:00:00Z", positionMin = 10, tmdb = "501")), series = mapOf("x" to series("x", "9")))
         val d = WatchSource("b", 1, resume = listOf(ep("b", "y", 3, played = "2026-10-21T10:00:00Z", positionMin = 20, tmdb = "502")), series = mapOf("y" to series("y", "9")))
-        val apart = WatchingMerge.merge(listOf(c, d), now = now)
-        assertEquals(2, apart.size)
-        assertEquals(2, apart.map { it.key }.toSet().size)
+        val show = WatchingMerge.merge(listOf(c, d), now = now).single()
+        assertEquals("series:tmdb:9", show.key)
+        assertEquals("b", show.target!!.server)
+        assertEquals(20 * 60_000L, show.startMs)
+        assertTrue(show.alternates.isEmpty())
+        assertEquals(setOf("a", "b"), show.resumePoints.map { it.server }.toSet())
 
         // No IDs at all: never merged on the title.
         val e = WatchSource("a", 0, resume = listOf(movie("n1", played = "2026-10-20T10:00:00Z", positionMin = 10)))
         val f = WatchSource("b", 1, resume = listOf(movie("n1", played = "2026-10-21T10:00:00Z", positionMin = 10)))
         assertEquals(2, WatchingMerge.merge(listOf(e, f), now = now).size)
+    }
+
+    @Test fun `an inherited show ID in the directory does not split differently progressed copies`() {
+        val a = WatchSource("a", 0, series = mapOf("x" to series("x", "9")),
+            resume = listOf(ep("a", "x", 2, positionMin = 4, played = "2026-10-20T10:00:00Z")),
+            episodes = mapOf("x" to listOf(ep("a", "x", 4, tmdb = "9"))))
+        val b = WatchSource("b", 1, series = mapOf("y" to series("y", "9")),
+            resume = listOf(ep("b", "y", 4, positionMin = 18, played = "2026-10-22T10:00:00Z", tmdb = "504")))
+        val card = WatchingMerge.merge(listOf(a, b), now = now).single()
+        assertEquals(Slot(1, 4), card.slot)
+        assertEquals("b", card.target!!.server)
+        assertEquals("a", card.alternates.single().server)
+        assertEquals(2, card.resumePoints.size)
+    }
+
+    @Test fun `a newer unnumbered episode keeps its exact resume target on one series card`() {
+        val a = WatchSource("a", 0, series = mapOf("x" to series("x", "9")),
+            resume = listOf(ep("a", "x", 2, positionMin = 4, played = "2026-10-20T10:00:00Z")))
+        val unnumbered = ep("b", "y", 3, positionMin = 8, played = "2026-10-21T10:00:00Z").copy(parentIndexNumber = null)
+        val b = WatchSource("b", 1, series = mapOf("y" to series("y", "9")), resume = listOf(unnumbered))
+        val card = WatchingMerge.merge(listOf(a, b), now = now).single()
+        assertEquals("series:tmdb:9", card.key)
+        assertEquals(unnumbered.id, card.target!!.item.id)
+        assertEquals(null, card.slot)
+        assertTrue(card.alternates.isEmpty())
     }
 
     @Test fun `the same film on two servers is one card at the newer position`() {

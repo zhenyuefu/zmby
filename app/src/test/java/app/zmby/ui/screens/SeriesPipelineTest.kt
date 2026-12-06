@@ -67,7 +67,8 @@ class SeriesPipelineTest {
             if (episodeFailures > 0) { episodeFailures--; throw IOException("connection reset") }
             return episodes[season.id].orEmpty()
         }
-        override suspend fun nextUp(server: String, seriesId: String) = next
+        var nextCalls = 0
+        override suspend fun nextUp(server: String, seriesId: String) = next.also { nextCalls++ }
         override suspend fun seasonPage(work: CatalogWork, season: Int): CatalogSeasonPage {
             catalogCalls += season
             if (catalogDelayMs > 0) kotlinx.coroutines.delay(catalogDelayMs)
@@ -172,6 +173,19 @@ class SeriesPipelineTest {
     private fun serverShow() = Fake().apply {
         seasons = listOf(season("s1", 1))
         episodes["s1"] = listOf(episode("e1", 1, 1), episode("e2", 1, 2))
+    }
+
+    @Test fun `catalogue identity and body do not repeat the server NextUp request`() = runTest {
+        val fake = serverShow()
+        val h = Harness(this, fake)
+        try {
+            advanceUntilIdle()
+            h.lookup.value = tmdbWork.copy(seasons = emptyList())
+            advanceUntilIdle()
+            h.canonical.value = tmdbWork
+            advanceUntilIdle()
+            assertEquals(1, fake.nextCalls)
+        } finally { h.close() }
     }
 
     @Test fun `when the catalogue cannot list the season the server's own seasons show, with a note`() = runTest {

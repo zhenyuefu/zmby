@@ -167,6 +167,19 @@ class LocalStore(val db: ZmbyDatabase, private val json: Json, private val clock
 
     suspend fun detail(server: String, itemId: String): ServerItem? = works.instance(server, itemId)?.let { decode(it, full = true) }
 
+    /** A locally played episode can precede its parent's appearance in the server's 在看 lists. */
+    fun seriesParents(missing: Map<String, List<String>>): Flow<Map<String, Map<String, BaseItemDto>>> {
+        val ids = missing.values.flatten().distinct()
+        if (ids.isEmpty()) return kotlinx.coroutines.flow.flowOf(emptyMap())
+        val wanted = missing.mapValues { it.value.toSet() }
+        val batches = ids.chunked(500).map { works.instancesFlow(it) }
+        return kotlinx.coroutines.flow.combine(batches) { pages ->
+            pages.flatMap { rows -> rows.filter { it.type == "Series" && it.itemId in wanted[it.serverId].orEmpty() } }
+                .mapNotNull { row -> decode(row, full = true) }
+                .groupBy { it.server }.mapValues { (_, refs) -> refs.associate { it.item.id to it.item } }
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
+    }
+
     /**
      * The stored user data of [refs] by [ServerItem.key], as it changes: what the 在看 lists and
      * stop reports last wrote (list rows, not the older detail copy).
@@ -357,6 +370,7 @@ class LocalStore(val db: ZmbyDatabase, private val json: Json, private val clock
         }
         versionDao.deleteServer(server)
         db.repoCache().deleteServer(server)
+        db.repoCache().delete(app.zmby.aggregate.HomeWatchingPreview.KIND, "", listOf(""))
         db.playHistory().deleteServer(server)
         db.episodeMappings().deleteServer(server)
         people.deleteServerAliases(server)

@@ -28,7 +28,17 @@ class CatalogHttp(private val http: OkHttpClient, private val dao: CatalogStorag
     val json = Json { ignoreUnknownKeys = true }
     private val blockedUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val requests = Semaphore(4)
-    private val locks = Array(32) { Mutex() }
+    private class RequestLock(val mutex: Mutex = Mutex(), var users: Int = 0)
+    private val locks = mutableMapOf<String, RequestLock>()
+
+    private suspend fun <T> withRequestLock(key: String, block: suspend () -> T): T {
+        val lock = synchronized(locks) { locks.getOrPut(key) { RequestLock() }.also { it.users++ } }
+        try {
+            return lock.mutex.withLock { block() }
+        } finally {
+            synchronized(locks) { if (--lock.users == 0) locks.remove(key) }
+        }
+    }
     val configured get() = token().isNotBlank()
     suspend fun tmdb(path: String, params: Map<String, String> = emptyMap(), ttl: Long = DAY): JsonObject {
         if (!configured) throw CatalogException("请在设置中填写 TMDB API Read Access Token")
@@ -116,14 +126,14 @@ class CatalogHttp(private val http: OkHttpClient, private val dao: CatalogStorag
     private suspend fun get(base: String, params: Map<String, String>, ttl: Long, auth: Boolean): JsonElement = withContext(Dispatchers.IO) {
         val url = base.toHttpUrl().newBuilder().apply { params.toSortedMap().forEach { (k,v) -> addQueryParameter(k,v) } }.build()
         val key = url.toString()
-        locks[(key.hashCode() and Int.MAX_VALUE) % locks.size].withLock {
+        withRequestLock(key) {
             // An unreadable row (too large for the cursor window, corrupt) is a miss, not a failure.
             val cached = try { dao.get(key) } catch (e: CancellationException) { throw e }
                 catch (e: Exception) { app.zmby.log.ZLog.w(TAG, "cache row unreadable: ${e.javaClass.simpleName}"); null }
             fun parsed() = cached?.let { runCatching { json.parseToJsonElement(it.json) }.getOrNull() }
-            if (cached != null && clock() - cached.fetchedAt in 0 until ttl) parsed()?.let { return@withLock it }
+            if (cached != null && clock() - cached.fetchedAt in 0 until ttl) parsed()?.let { return@withRequestLock it }
             try {
-                if ((blockedUntil[url.host] ?: 0) > clock()) return@withLock parsed() ?: throw CatalogException("影视数据库暂时限制请求，请稍后重试")
+                if ((blockedUntil[url.host] ?: 0) > clock()) return@withRequestLock parsed() ?: throw CatalogException("影视数据库暂时限制请求，请稍后重试")
                 val request = Request.Builder().url(url).header("User-Agent", userAgent)
                     .header("Accept", "application/json").apply { if (auth) header("Authorization", "Bearer ${token().trim()}") }.build()
                 val body = requests.withPermit { fetch(request) }

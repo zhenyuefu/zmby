@@ -7,6 +7,8 @@ import app.zmby.ZmbyApp
 import app.zmby.trailer.ImdbTrailers
 import app.zmby.trailer.TrailerInfo
 import app.zmby.trailer.TrailerQuery
+import app.zmby.aggregate.HomeWatchingPreview
+import app.zmby.aggregate.watchAccounts
 import app.zmby.aggregate.HomeRows
 import app.zmby.aggregate.WatchCard
 import app.zmby.aggregate.WatchState
@@ -26,6 +28,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -94,7 +98,7 @@ private const val HERO_DETAIL_WAIT_MS = 5_000L
 
 /** Start local subscriptions during background initialization, independently of the home screen and network. */
 @OptIn(ExperimentalCoroutinesApi::class)
-internal class HomeLocalRows(private val app: ZmbyApp) {
+internal class HomeLocalRows(private val app: ZmbyApp, initialPreview: HomeWatchingPreview?) {
     private val scope = kotlinx.coroutines.CoroutineScope(app.appScope.coroutineContext + kotlinx.coroutines.Dispatchers.Default)
     val servers = kotlinx.coroutines.flow.combine(app.registry.lineup, app.sources.rows) { _, _ ->
         HomeServers(
@@ -106,15 +110,58 @@ internal class HomeLocalRows(private val app: ZmbyApp) {
         )
     }.distinctUntilChanged()
 
-    private val cached = servers.flatMapLatest { app.home.rows(it) }.shareIn(scope, SharingStarted.Eagerly, replay = 1)
+    private val accounts = kotlinx.coroutines.flow.combine(app.registry.lineup, app.sources.rows) { _, _ ->
+        app.registry.watchAccounts(app.sources.servers(SourceFeature.WatchHistory))
+    }.distinctUntilChanged()
+    private val live = accounts.flatMapLatest { owners ->
+        val ids = owners.map { it.server }
+        app.home.watching.cards(ids, ids.withIndex().associate { it.value to it.index }).map { owners to it }
+    }.shareIn(scope, SharingStarted.Eagerly, replay = 1)
+    private val latest = servers.flatMapLatest { s -> app.home.latestRows(s).map { s to it } }.shareIn(scope, SharingStarted.Eagerly, replay = 1)
+    private val cached = servers.flatMapLatest { s ->
+        app.home.rows(s, live.filter { (owners, _) -> owners.map { it.server } == s.watch }.map { it.second },
+            latest.filter { it.first == s }.map { it.second })
+    }.shareIn(scope, SharingStarted.Eagerly, replay = 1)
     val rows = cached.stateIn(scope, SharingStarted.Eagerly, HomeRows.EMPTY)
     val cacheReady = cached.map { true }.stateIn(scope, SharingStarted.Eagerly, false)
     suspend fun awaitCache() { cached.first() }
 
-    /** 在看 (ui-spec §2.18): the home row and the page; without 下一集 when the setting is off. */
-    val watching: StateFlow<List<WatchCard>> = kotlinx.coroutines.flow.combine(rows, app.settings.watchingIncludesNextUp.flow) { r, next ->
-        if (next) r.watching else r.watching.filter { it.state == WatchState.Resume }
-    }.flowOn(kotlinx.coroutines.Dispatchers.Default).stateIn(scope, SharingStarted.Eagerly, emptyList())
+    private fun List<WatchCard>.visible(next: Boolean) = if (next) this else filter { it.state == WatchState.Resume }
+    val watching = kotlinx.coroutines.flow.combine(live, app.settings.watchingIncludesNextUp.flow) { (_, cards), next ->
+        cards.visible(next)
+    }.stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    // The first composition and remote actions see the same saved row while Room rebuilds
+    // full progress and episode directories. Never publish or save a preview for another login.
+    private var lastPreview = initialPreview
+    val homeWatching = kotlinx.coroutines.flow.combine(accounts, app.settings.watchingIncludesNextUp.flow) { owners, next -> owners to next }
+        .flatMapLatest { (owners, next) ->
+            flow {
+                val saved = lastPreview?.takeIf { it.accounts == owners && it.includeNext == next }
+                emit(saved?.cards.orEmpty())
+                // Upgrade from an older cache: recover the row from the short progress lists
+                // while the shared live subscription reads the full episode directories.
+                if (saved == null && owners.isNotEmpty() && live.replayCache.none { it.first == owners }) {
+                    val ids = owners.map { it.server }
+                    val quick = app.home.watching.cards(ids, ids.withIndex().associate { it.value to it.index },
+                        includeDirectories = false).first()
+                    if (live.replayCache.none { it.first == owners }) emit(quick.visible(next).take(HomeWatchingPreview.LIMIT))
+                }
+                var previous = saved
+                live.filter { it.first == owners }.map { (_, cards) -> HomeWatchingPreview(owners, next, cards.visible(next).take(HomeWatchingPreview.LIMIT)) }
+                    .distinctUntilChanged().collect { preview ->
+                        lastPreview = preview
+                        emit(preview.cards)
+                        if (preview != previous) {
+                            try {
+                                preview.save(app.store.db.repoCache())
+                                previous = preview
+                            } catch (e: CancellationException) { throw e }
+                            catch (e: Exception) { ZLog.w("Home", "could not save watching preview", e) }
+                        }
+                    }
+            }
+        }.stateIn(scope, SharingStarted.Eagerly, initialPreview?.cards.orEmpty())
 
     /** 首页来源: "" for 全部, else a server id (a deleted or hidden server falls back to 全部). */
     val source: StateFlow<String> = kotlinx.coroutines.flow.combine(app.settings.homeSource.flow, servers) { id, s ->
@@ -131,7 +178,7 @@ internal class HomeLocalRows(private val app: ZmbyApp) {
     private fun typeYear(item: BaseItemDto) = listOfNotNull(if (item.type == "Series") "剧集" else "电影", item.productionYear?.toString()).joinToString(" · ")
 
     /** 最新添加 for the selected source, with 「n 个版本」 when several servers have the work. */
-    val latestRow: StateFlow<List<PosterModel>> = kotlinx.coroutines.flow.combine(rows, serverHome, app.settings.showLatestRow.flow, app.cardFaces.version) { r, own, show, _ ->
+    val latestRow: StateFlow<List<PosterModel>> = kotlinx.coroutines.flow.combine(latest.map { it.second }, serverHome, app.settings.showLatestRow.flow, app.cardFaces.version) { r, own, show, _ ->
         if (!show) emptyList() else (own?.recent?.take(24) ?: r.latest).map { ref ->
             val count = if (own == null) r.latestCopies[ref.key] ?: 1 else 1
             val face = app.cardFaces.face(ref)
@@ -170,9 +217,9 @@ internal class HomeLocalRows(private val app: ZmbyApp) {
         }
     }.distinctUntilChanged().flowOn(kotlinx.coroutines.Dispatchers.Default).stateIn(scope, SharingStarted.Eagerly, emptyList())
 
-    val layout: StateFlow<HomeLayout> = kotlinx.coroutines.flow.combine(watching, watchlistRow, librariesRow, libraryRows, latestRow) { w, wl, libs, libRows, latest ->
+    val layout: StateFlow<HomeLayout> = kotlinx.coroutines.flow.combine(homeWatching, watchlistRow, librariesRow, libraryRows, latestRow) { w, wl, libs, libRows, latest ->
         HomeLayout(w.isNotEmpty(), wl.isNotEmpty(), libs.isNotEmpty(), libRows.map { it.key }, latest.isNotEmpty())
-    }.distinctUntilChanged().stateIn(scope, SharingStarted.Eagerly, HomeLayout(watchlist = watchlistRow.value.isNotEmpty()))
+    }.distinctUntilChanged().stateIn(scope, SharingStarted.Eagerly, HomeLayout(watching = homeWatching.value.isNotEmpty(), watchlist = watchlistRow.value.isNotEmpty()))
 
 
 }
@@ -185,6 +232,7 @@ class HomeViewModel(private val app: ZmbyApp) : ViewModel() {
      */
     private val servers = app.homeLocalRows.servers
     val rows = app.homeLocalRows.rows
+    val homeWatching = app.homeLocalRows.homeWatching
     val watching = app.homeLocalRows.watching
     val source = app.homeLocalRows.source
     val serverHome = app.homeLocalRows.serverHome

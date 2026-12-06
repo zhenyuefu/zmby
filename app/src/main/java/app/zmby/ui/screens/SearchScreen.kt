@@ -188,12 +188,10 @@ private fun SearchAsideHost(vm: SearchViewModel, keyA: FocusRequester, candidate
 private fun SearchResults(nav: Nav, vm: SearchViewModel, resultGrid: androidx.compose.foundation.lazy.grid.LazyGridState, resultEntry: FocusRequester, modifier: Modifier) {
     TraceRecomposition("Search.results")
     val app = LocalContext.current.zmby
-    val library = app.library
     val servers by app.registry.lineup.collectAsStateWithLifecycle()
     val liveState by vm.liveState.collectAsStateWithLifecycle()
     val catalog by vm.catalog.collectAsStateWithLifecycle()
-    val mergedInput by vm.merged.collectAsStateWithLifecycle()
-    val merged = mergedInput.second
+    val loose by vm.loose.collectAsStateWithLifecycle()
     val cards by vm.cards.collectAsStateWithLifecycle()
     Column(
         modifier.fillMaxHeight().padding(start = 40.dp, end = 60.dp, top = 64.dp),
@@ -204,7 +202,6 @@ private fun SearchResults(nav: Nav, vm: SearchViewModel, resultGrid: androidx.co
         val snap = liveState.snapshot
         if (snap != null) StatusRow(snap, servers)
         val works = cards
-        val loose = merged?.unmerged.orEmpty()
         if (works.isNotEmpty() || loose.isNotEmpty()) {
             LazyVerticalGrid(
                 columns = GridCells.FixedSize(196.dp),
@@ -227,16 +224,13 @@ private fun SearchResults(nav: Nav, vm: SearchViewModel, resultGrid: androidx.co
                 }
                 if (loose.isNotEmpty()) {
                     item(key = "loose", span = { GridItemSpan(maxLineSpan) }, contentType = "title") {
-                        Column(Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                            Text("未能合并", fontSize = 26.sp, fontWeight = FontWeight.Bold)
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                                loose.forEachIndexed { i, h ->
-                                    LooseChip(h, library.status(h.server)?.name.orEmpty(),
-                                        modifier = if (works.isEmpty() && i == 0) Modifier.focusRequester(resultEntry) else Modifier,
-                                    ) { nav.open(h.ref) }
-                                }
-                            }
-                        }
+                        Text("未能合并", fontSize = 26.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 10.dp))
+                    }
+                    itemsIndexed(loose, key = { _, h -> "loose:${h.ref.key}" }, contentType = { _, _ -> "unmerged" },
+                        span = { _, _ -> GridItemSpan(minOf(2, maxLineSpan)) }) { i, h ->
+                        LooseChip(h,
+                            modifier = if (works.isEmpty() && i == 0) Modifier.focusRequester(resultEntry) else Modifier,
+                        ) { nav.open(h.ref) }
                     }
                 }
             }
@@ -278,16 +272,15 @@ private const val MAX_CHIPS = 6
 
 /** 「标题 · 服务器」 for hits that could not be merged (no external IDs). */
 @Composable
-private fun LooseChip(h: Hit, server: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
+private fun LooseChip(h: LooseSearchCard, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val shape = RoundedCornerShape(20.dp)
-    Focusable(onClick, modifier = modifier, shape = shape, focusedScale = 1.04f, outline = 0.dp, shadow = 0.dp, label = "未合并 ${h.item.name}", focusKey = "loose:${h.ref.key}") { focused ->
+    Focusable(onClick, modifier = modifier, shape = shape, focusedScale = 1.04f, outline = 0.dp, shadow = 0.dp, label = "未合并 ${h.title}", focusKey = "loose:${h.ref.key}") { focused ->
         Row(
             Modifier.then(if (focused) Modifier.liftShadow(shape).onFill(shape) else Modifier.groupCard(shape)).padding(horizontal = 22.dp, vertical = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            val title = listOfNotNull(titleOf(h.item), h.item.productionYear?.let { "($it)" }).joinToString(" ")
-            Text(title, fontSize = 19.sp, color = if (focused) Z.onFocus else Z.textPrimary, maxLines = 1)
-            Text("· $server", fontSize = 19.sp, color = if (focused) Z.onFocusSecondary else Z.textTertiary, maxLines = 1)
+            Text(h.title, fontSize = 19.sp, color = if (focused) Z.onFocus else Z.textPrimary, maxLines = 1)
+            Text("· ${h.serverName}", fontSize = 19.sp, color = if (focused) Z.onFocusSecondary else Z.textTertiary, maxLines = 1)
         }
     }
 }

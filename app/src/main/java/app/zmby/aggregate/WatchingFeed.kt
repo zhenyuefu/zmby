@@ -33,30 +33,35 @@ data class RemoveOutcome(val failed: List<String>, val hidden: Boolean)
  */
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class WatchingFeed(private val library: Library, private val fanOut: FanOut, private val store: LocalStore) {
-    fun cards(servers: List<String>, order: Map<String, Int>): Flow<List<WatchCard>> {
+    fun cards(servers: List<String>, order: Map<String, Int>, includeDirectories: Boolean = true): Flow<List<WatchCard>> {
         val base = servers.flatMap { listOf(resumeKey(it), nextUpKey(it), playedKey(it), seriesKey(it)) }
-        return store.listsFlow(base).flatMapLatest { lists ->
-            val watched = servers.associateWith { s -> seriesIn(s, lists) }
-            val dirKeys = watched.flatMap { (s, ids) -> ids.map { episodesKey(s, it) } }
-            combine(store.listsFlow(dirKeys), store.watchingHidden.observe(), store.episodeMappings.observeAll(),
-                store.reportedWatching(servers)) { dirs, hidden, rules, reports ->
-                val local = reports.mapNotNull { ref -> ref.item.userData?.let { ref.key to it } }.toMap()
+        return combine(store.listsFlow(base), store.reportedWatching(servers)) { lists, reports -> lists to reports }
+            .flatMapLatest { (lists, reports) ->
                 val byServer = reports.groupBy { it.server }
-                fun watchedItems(list: CachedList?) = list?.items.orEmpty().map { it.withPlaybackProgress(local).item }
-                val sources = servers.map { s ->
-                    WatchSource(
-                        server = s,
-                        order = order[s] ?: Int.MAX_VALUE,
-                        resume = watchedItems(lists[resumeKey(s)]) + byServer[s].orEmpty().map { it.item },
-                        nextUp = watchedItems(lists[nextUpKey(s)]),
-                        played = watchedItems(lists[playedKey(s)]) + byServer[s].orEmpty().map { it.item },
-                        series = items(lists[seriesKey(s)]).associateBy { it.id },
-                        episodes = watched[s].orEmpty().associateWith { watchedItems(dirs[episodesKey(s, it)]) }.filterValues { it.isNotEmpty() },
-                    )
+                val watched = servers.associateWith { s -> (seriesIn(s, lists) + byServer[s].orEmpty().mapNotNull { it.item.seriesId }).distinct() }
+                val missing = watched.mapValues { (s, ids) ->
+                    val identified = items(lists[seriesKey(s)]).filter { externalIds(it).isNotEmpty() }.mapTo(hashSetOf()) { it.id }
+                    ids.filterNot { it in identified }
                 }
-                WatchingMerge.merge(sources, rules, hidden.associate { it.workKey to it.hiddenAt })
-            }
-        }.flowOn(Dispatchers.Default)
+                val dirKeys = if (includeDirectories) watched.flatMap { (s, ids) -> ids.map { episodesKey(s, it) } } else emptyList()
+                combine(store.listsFlow(dirKeys), store.watchingHidden.observe(), store.episodeMappings.observeAll(),
+                    store.seriesParents(missing)) { dirs, hidden, rules, parents ->
+                    val local = reports.mapNotNull { ref -> ref.item.userData?.let { ref.key to it } }.toMap()
+                    fun watchedItems(list: CachedList?) = list?.items.orEmpty().map { it.withPlaybackProgress(local).item }
+                    val sources = servers.map { s ->
+                        WatchSource(
+                            server = s,
+                            order = order[s] ?: Int.MAX_VALUE,
+                            resume = watchedItems(lists[resumeKey(s)]) + byServer[s].orEmpty().map { it.item },
+                            nextUp = watchedItems(lists[nextUpKey(s)]),
+                            played = watchedItems(lists[playedKey(s)]) + byServer[s].orEmpty().map { it.item },
+                            series = items(lists[seriesKey(s)]).associateBy { it.id } + parents[s].orEmpty(),
+                            episodes = watched[s].orEmpty().associateWith { watchedItems(dirs[episodesKey(s, it)]) }.filterValues { it.isNotEmpty() },
+                        )
+                    }
+                    WatchingMerge.merge(sources, rules, hidden.associate { it.workKey to it.hiddenAt })
+                }
+            }.flowOn(Dispatchers.Default)
     }
 
     /** When [refresh] last asked the servers; 0 = not yet in this process, or invalidated. */
@@ -90,7 +95,9 @@ class WatchingFeed(private val library: Library, private val fanOut: FanOut, pri
 
     private suspend fun refreshSeries(servers: List<String>) {
         val lists = store.listsFlow(servers.flatMap { listOf(resumeKey(it), nextUpKey(it), playedKey(it)) }).first()
-        collect(servers.filter { seriesIn(it, lists).isNotEmpty() }, "series", { s -> library.itemsByIds(s, seriesIn(s, lists)) }) { s, items -> store.putList(seriesKey(s), s, items) }
+        val reports = store.reportedWatching(servers).first().groupBy { it.server }
+        val seriesIds = servers.associateWith { s -> (seriesIn(s, lists) + reports[s].orEmpty().mapNotNull { it.item.seriesId }).distinct() }
+        collect(servers.filter { seriesIds.getValue(it).isNotEmpty() }, "series", { s -> library.itemsByIds(s, seriesIds.getValue(s)) }) { s, items -> store.putList(seriesKey(s), s, items) }
         val all = store.listsFlow(servers.map(::seriesKey)).first() + lists
         // The series being watched (part-way or next up somewhere), by external ID across servers.
         fun ids(s: String, seriesId: String) = all[seriesKey(s)]?.items?.firstOrNull { it.item.id == seriesId }?.item?.let(::externalIds).orEmpty()

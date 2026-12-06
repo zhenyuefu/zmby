@@ -1,5 +1,8 @@
 package app.zmby.ui.components
 
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import kotlin.math.roundToInt
 import androidx.core.graphics.createBitmap
 import android.graphics.Bitmap
@@ -12,6 +15,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
@@ -47,6 +52,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
@@ -59,6 +65,7 @@ import android.content.Context
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import coil.size.Size as CoilSize
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import coil.transform.Transformation
@@ -141,34 +148,41 @@ class Backdrop(
 ) {
     internal var coordinates: LayoutCoordinates? = null
 
-    private var source: SliceSource? = null
+    internal class DetailTextures(val panel: ImageBitmap, val overlay: ImageBitmap)
+    internal var textures by mutableStateOf<DetailTextures?>(null)
+        private set
 
-    /**
-     * The blurred copy with the scrims already laid over it, at about [SLICE_WIDTH] pixels wide in
-     * [area]'s shape (performance plan R6): a detail panel then fills its shape from one small image
-     * instead of four full-area layers. Rebuilt only when the scrims' scroll-driven strength changes
-     * (in 1/32 steps, finer than a blurred image shows). Null without a blurred copy.
-     */
-    internal fun sliceSource(area: androidx.compose.ui.geometry.Size, density: androidx.compose.ui.unit.Density): ImageBitmap? {
-        val image = blurred ?: return null
-        if (area.width <= 0f || area.height <= 0f) return null
-        val dim = (scrims.dim() * 32).roundToInt()
-        val strength = (scrims.strength() * 32).roundToInt() * 64 + (scrims.lightness() * 32).roundToInt()
-        source?.takeIf { it.area == area && it.dim == dim && it.strength == strength }?.let { return it.bitmap }
-        val k = SLICE_WIDTH / area.width
-        val w = SLICE_WIDTH.roundToInt()
-        val h = (area.height * k).roundToInt().coerceAtLeast(1)
-        val bitmap = ImageBitmap(w, h)
-        androidx.compose.ui.graphics.drawscope.CanvasDrawScope().draw(density, androidx.compose.ui.unit.LayoutDirection.Ltr,
-            androidx.compose.ui.graphics.Canvas(bitmap), androidx.compose.ui.geometry.Size(w.toFloat(), h.toFloat())) {
-            drawCover(image, size)
-            with(scrims) { draw(size) }
+    /** Paint small glass and backdrop textures on a worker. The overlay contains the blurred
+     * image at the current opacity and the scrims; it composites over either the sharp art or video. */
+    suspend fun prepareSlices(image: ImageBitmap, size: IntSize, density: Density, blur: () -> Float) {
+        val width = SLICE_WIDTH.roundToInt()
+        val height = (size.height.toFloat() * width / size.width).roundToInt().coerceAtLeast(1)
+        // Bounded by this image and viewport; reversing across a section can reuse its recently uploaded textures.
+        val recent = android.util.LruCache<SliceShading, DetailTextures>(6)
+        snapshotFlow {
+            SliceShading((scrims.dim() * 32).roundToInt(), (scrims.strength() * 32).roundToInt(),
+                (scrims.lightness() * 32).roundToInt(), if ("blurcover" in app.zmby.Diagnostics.drawOff) 0 else (blur() * 32).roundToInt())
+        }.conflate().collect { shading ->
+            textures = recent.get(shading) ?: withContext(Dispatchers.Default) {
+                val fixed = scrims.copy(dim = { shading.dim / 32f }, strength = { shading.strength / 32f },
+                    lightness = { shading.lightness / 32f })
+                fun paint(blurAlpha: Float): ImageBitmap {
+                    val bitmap = ImageBitmap(width, height)
+                    CanvasDrawScope().draw(density, LayoutDirection.Ltr,
+                        androidx.compose.ui.graphics.Canvas(bitmap), Size(width.toFloat(), height.toFloat())) {
+                        if (blurAlpha > 0f) drawCover(image, this.size, blurAlpha)
+                        with(fixed) { draw(this@draw.size) }
+                    }
+                    bitmap.prepareToDraw()
+                    return bitmap
+                }
+                val panel = paint(1f)
+                DetailTextures(panel, if (shading.blur == 32) panel else paint(shading.blur / 32f))
+            }.also { recent.put(shading, it) }
         }
-        source = SliceSource(area, dim, strength, bitmap)
-        return bitmap
     }
 
-    private class SliceSource(val area: androidx.compose.ui.geometry.Size, val dim: Int, val strength: Int, val bitmap: ImageBitmap)
+    private data class SliceShading(val dim: Int, val strength: Int, val lightness: Int, val blur: Int)
 
     private companion object { const val SLICE_WIDTH = 256f }
 }
@@ -239,11 +253,20 @@ fun BackdropLayer(modifier: Modifier = Modifier, layer: (@Composable BoxScope.()
         Box(modifier.onGloballyPositioned { backdrop.coordinates = it }, content = layer)
         return
     }
+    val density = LocalDensity.current
+    var sliceArea by remember(backdrop) { mutableStateOf(IntSize.Zero) }
+    val image = backdrop.blurred
+    if (blurProgress != null && image != null && sliceArea.width > 0 && sliceArea.height > 0) {
+        LaunchedEffect(backdrop, sliceArea, density) { backdrop.prepareSlices(image, sliceArea, density, blurProgress) }
+    }
     // Only over an image: without one there are no scrims either, and text would sit on bare video.
     val video = trailer?.takeIf { it.key != null && backdrop.url != null }
     Box(
         modifier
-            .onGloballyPositioned { backdrop.coordinates = it }
+            .onGloballyPositioned {
+                backdrop.coordinates = it
+                if (blurProgress != null && image != null) sliceArea = it.size
+            }
             // The backdrop and its two full-screen scrims change only with the image: rendered once
             // into an offscreen layer, each frame then draws one textured quad. The Z9X 8K redraws the
             // whole screen every frame (it reports full-screen damage), and these three passes cost
@@ -258,12 +281,17 @@ fun BackdropLayer(modifier: Modifier = Modifier, layer: (@Composable BoxScope.()
         // The stage at the top of the page, the ambient layer around it (ui-spec §2.23).
         if (video != null) TrailerStage(video)
         if (backdrop.url != null && "backdrop" !in app.zmby.Diagnostics.drawOff) {
-            if (blurProgress != null && backdrop.blurred != null && "blurcover" !in app.zmby.Diagnostics.drawOff) {
-                Box(Modifier.fillMaxSize().drawWithCache {
-                    onDrawBehind { drawCover(backdrop.blurred, size, blurProgress()) }
-                })
-            }
-            Box(Modifier.fillMaxSize().drawWithCache { onDrawBehind { with(backdrop.scrims) { draw(size) } } })
+            Box(Modifier.fillMaxSize().drawWithCache {
+                onDrawBehind {
+                    val overlay = backdrop.textures?.overlay
+                    if (overlay != null) drawCover(overlay, size)
+                    else {
+                        if (blurProgress != null && image != null && "blurcover" !in app.zmby.Diagnostics.drawOff)
+                            drawCover(image, size, blurProgress())
+                        with(backdrop.scrims) { draw(size) }
+                    }
+                }
+            })
         }
         // Detail pages: the status chip at the top right, clear of the strip below (ui-spec §2.23).
         if (video != null) TrailerChip(video, Modifier.align(androidx.compose.ui.Alignment.TopEnd).padding(top = 48.dp, end = 80.dp))

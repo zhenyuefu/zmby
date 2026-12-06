@@ -40,6 +40,7 @@ class MainActivity : ComponentActivity() {
         window.filterRemoteKeys { event ->
             if (event.action == KeyEvent.ACTION_DOWN) {
                 RemoteInput.lastKeyAt = event.eventTime
+                Diagnostics.keyDown(event)
                 if (event.repeatCount == 0) ZLog.v("Key", KeyEvent.keyCodeToString(event.keyCode))
             }
         }
@@ -118,8 +119,8 @@ private fun App(activity: android.app.Activity) {
             states.SaveableStateProvider(entry.id) {
                 when (val route = entry.route) {
                     Route.Home -> HomeScreen(nav, homeTab, onExit = activity::finish) { homeTab = it }
-                    is Route.Detail -> DetailScreen(nav, route.server, route.itemId, route.resourceOnly)
-                    is Route.Series -> SeriesScreen(nav, route.server, route.seriesId, route.episodeId)
+                    is Route.Detail -> DetailScreen(nav, route.server, route.itemId, route.resourceOnly, seed = route.seed)
+                    is Route.Series -> SeriesScreen(nav, route.server, route.seriesId, route.episodeId, seed = route.seed)
                     is Route.Catalog -> app.zmby.ui.screens.CatalogRouteScreen(nav, route)
                     is Route.CatalogPerson -> app.zmby.ui.screens.CatalogPersonScreen(nav, route.source, route.id)
                     Route.Search -> SearchScreen(nav)
