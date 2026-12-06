@@ -3,6 +3,7 @@ package app.zmby.overlay
 import android.content.Context
 import android.graphics.PixelFormat
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import androidx.compose.runtime.Composable
@@ -25,6 +26,7 @@ import androidx.tv.material3.LocalTextStyle
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.darkColorScheme
 import app.zmby.log.ZLog
+import app.zmby.ui.remoteKeyFilter
 import app.zmby.ui.theme.Z
 import app.zmby.ui.theme.Z as Tokens
 
@@ -92,6 +94,9 @@ class OverlayComposeView(context: Context, private val content: @Composable () -
         setViewTreeSavedStateRegistryOwner(owner)
         owner.start()
     }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        remoteKeyFilter.consumes(event) || super.dispatchKeyEvent(event)
 
     @Composable
     override fun Content() {

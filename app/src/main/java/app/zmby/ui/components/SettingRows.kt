@@ -27,7 +27,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.*
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.platform.LocalDensity
 import app.zmby.ui.rememberInitialFocus
@@ -106,7 +105,7 @@ fun ChoiceSetting(title: String, options: List<String>, selected: Int, onSelect:
         var choosing by remember { mutableStateOf(false) }
         val design = LocalDensity.current
         ValueSetting(title, options.getOrNull(selected), onClick = { choosing = true }, sub = sub, warn = warn)
-        if (choosing) Dialog(onDismissRequest = { choosing = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        if (choosing) RemoteDialog(onDismissRequest = { choosing = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
           CompositionLocalProvider(LocalDensity provides design, LocalBackdrop provides null) {
             Column(Modifier.width(640.dp).panelSurface(RoundedCornerShape(32.dp)).padding(28.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
                 Text(title, fontSize = 30.sp, fontWeight = FontWeight.Bold)

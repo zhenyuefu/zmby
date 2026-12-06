@@ -1,5 +1,6 @@
 package app.zmby.ui.screens
 
+import app.zmby.ui.components.RemoteDialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
@@ -90,6 +91,11 @@ internal fun ZmbyApp.inputTarget(field: InputField, server: String? = null): Pai
         { v -> versionPatternError(v) },
         { v -> settings.versionPattern.set(v) },
     )
+    // Check and append under one registry lock so racing submissions get the actual save result.
+    InputField.ServerLine -> Pair(
+        { value -> registry.addLine(requireNotNull(server), value) },
+        {},
+    )
     InputField.UserAgent -> Pair(
         { v -> InputSession.checkUserAgent(v) },
         { v -> server?.let { library.setUa(it, UaMode.Custom, v) } },
@@ -111,9 +117,12 @@ fun PhoneInputDialog(field: InputField, server: String? = null, onDismiss: () ->
     BlockSideNav()
     val app = LocalContext.current.zmby
     var generation by remember { mutableIntStateOf(0) }
-    val session = remember(generation) {
+    val session = remember(generation, field, server) {
         val (validate, save) = app.inputTarget(field, server)
-        InputSession(app.lanServer, field, validate, save, initialMirror = if (field == InputField.UpdateMirror) app.settings.updateMirror.value else "")
+        InputSession(app.lanServer, field, validate, save, initialMirror = if (field == InputField.UpdateMirror) app.settings.updateMirror.value else "",
+            lineContext = {
+                if (field == InputField.ServerLine && server != null) app.registry.get(server)?.config?.phoneLines().orEmpty() else ""
+            })
     }
     var port by remember(session) { mutableStateOf<Int?>(null) }
     var ip by remember(session) { mutableStateOf<String?>(null) }
@@ -145,7 +154,7 @@ fun PhoneInputDialog(field: InputField, server: String? = null, onDismiss: () ->
     // Its own window, so it covers the whole screen from wherever it is opened; Back closes it. The
     // window brings its own density: the design grid's is passed in again.
     val design = androidx.compose.ui.platform.LocalDensity.current
-    androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss, properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+    RemoteDialog(onDismissRequest = onDismiss, properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
     // Glass here cannot read the page's backdrop: the dialog is another window (another layout tree).
     androidx.compose.runtime.CompositionLocalProvider(LocalBackdrop provides null, androidx.compose.ui.platform.LocalDensity provides design) {
     Box(Modifier.fillMaxSize().background(Color(0x80050608))) {

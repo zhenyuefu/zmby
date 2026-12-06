@@ -1,6 +1,7 @@
 package app.zmby
 
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -18,6 +19,7 @@ import app.zmby.ui.LocalNavEntry
 import app.zmby.ui.NavEntry
 import app.zmby.log.ZLog
 import app.zmby.ui.Nav
+import app.zmby.ui.filterRemoteKeys
 import app.zmby.ui.RemoteInput
 import app.zmby.ui.Route
 import app.zmby.ui.screens.DetailScreen
@@ -35,15 +37,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Observe remote input through the public Window callback, then keep normal dispatch intact.
-        val callback = window.callback
-        window.callback = object : android.view.Window.Callback by callback {
-            override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-                if (event.action == android.view.KeyEvent.ACTION_DOWN) {
-                    RemoteInput.lastKeyAt = event.eventTime
-                    if (event.repeatCount == 0) ZLog.v("Key", android.view.KeyEvent.keyCodeToString(event.keyCode))
-                }
-                return callback.dispatchKeyEvent(event)
+        window.filterRemoteKeys { event ->
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                RemoteInput.lastKeyAt = event.eventTime
+                if (event.repeatCount == 0) ZLog.v("Key", KeyEvent.keyCodeToString(event.keyCode))
             }
         }
         setContent {

@@ -51,6 +51,23 @@ class RegistryTest {
         assertEquals("家", reg.lineup.value.last().name)
     }
 
+    @Test fun discoveredAndManualLinesMergeIntoTheCurrentAccountOnce() {
+        val store = MemoryRegistryStore()
+        val reg = ServerRegistry(store)
+        val c = reg.add(config("a", "https://primary.example"))
+        val session = c.session()
+        val domains = listOf("https://PRIMARY.example/", "https://cdn.example/TV", "https://cdn.example/TV/", "https://cdn.example/?token=x")
+            .map { app.zmby.emby.EmbyClient.Domain("备用", it) }
+        assertEquals(1, reg.mergeDomains(session, domains))
+        assertEquals(0, reg.mergeDomains(session, domains))
+        assertEquals(c.line, reg.get("a")!!.config.line)
+        assertEquals("这条线路已存在", reg.addLine("a", "https://cdn.example/TV"))
+        assertEquals(null, reg.addLine("a", "lan.example:8096"))
+        assertEquals(3, ServerRegistry(store).get("a")!!.config.lines.size)
+        reg.update("a") { it.copy(token = "replaced") }
+        assertEquals(0, reg.mergeDomains(session, listOf(app.zmby.emby.EmbyClient.Domain("旧", "https://old.example"))))
+    }
+
     private fun config(id: String, url: String, emby: String? = null, user: String = "u") =
         ServerConfig(id, id, listOf(ServerLine("$id-l", "主线路", url)), "$id-l", user, "tok-$id", embyServerId = emby)
 

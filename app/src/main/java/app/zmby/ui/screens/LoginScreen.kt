@@ -132,9 +132,16 @@ internal fun Field(
     val focusManager = LocalFocusManager.current
     val shape = RoundedCornerShape(percent = 50)
     val style = TextStyle(fontSize = fontSize.sp, color = Z.textPrimary, fontWeight = FontWeight.SemiBold)
+    var returnToBox by remember { mutableStateOf(false) }
+    LaunchedEffect(editing, returnToBox) {
+        if (!editing && returnToBox) {
+            box.requestWhenReady()
+            returnToBox = false
+        }
+    }
     fun finish(next: Boolean) {
         editing = false
-        if (next) focusManager.moveFocus(FocusDirection.Down) else box.requestFocus()
+        if (next) focusManager.moveFocus(FocusDirection.Down) else returnToBox = true
     }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (showLabel) Text(label, fontSize = 19.sp, color = Z.textTertiary)

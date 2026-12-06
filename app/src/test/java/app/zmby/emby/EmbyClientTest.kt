@@ -43,6 +43,27 @@ class EmbyClientTest {
     @After
     fun tearDown() = server.shutdown()
 
+    @Test fun discoversDomainsAtTheEmbyEndpointUsingTheSessionHeader() = runTest {
+        for (base in listOf("/books", "/books/emby")) {
+            server.enqueue(MockResponse().setBody("""{"ok":true,"data":[{"name":"备用","url":"https://backup.example"}]}"""))
+            val domains = client.serverDomains(session.copy(baseUrl = server.url(base).toString()))
+            assertEquals(listOf(EmbyClient.Domain("备用", "https://backup.example")), domains)
+            val request = server.takeRequest()
+            assertEquals("/books/emby/System/Ext/ServerDomains", request.path)
+            assertEquals("tok", request.getHeader("X-Emby-Token"))
+        }
+    }
+
+    @Test fun missingInvalidAndRedirectedExtensionsLeaveLinesAlone() = runTest {
+        for (response in listOf(MockResponse().setResponseCode(404), MockResponse().setBody("<html>"),
+            MockResponse().setBody("""{"ok":false,"data":[]}"""),
+            MockResponse().setResponseCode(302).setHeader("Location", server.url("/elsewhere")))) {
+            server.enqueue(response)
+            assertTrue(client.serverDomains(session).isEmpty())
+        }
+        assertEquals(4, server.requestCount)
+    }
+
     @Test fun watchListsRequestTheExplicitLastPlayedDateField() = runTest {
         repeat(3) { server.enqueue(MockResponse().setBody("""{"Items":[],"TotalRecordCount":0}""")) }
         client.resume(session)

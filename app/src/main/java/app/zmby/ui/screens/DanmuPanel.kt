@@ -1,5 +1,6 @@
 package app.zmby.ui.screens
 
+import app.zmby.ui.components.RemoteDialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
@@ -51,7 +52,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.tv.material3.Text
 import app.zmby.danmu.DanmuMatch
@@ -381,7 +381,7 @@ private fun DanmuPanel(ref: ServerItem, matchPending: Boolean, onDismiss: () -> 
         }
     }
 
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+    RemoteDialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         DialogDim(0.55f)
         CompositionLocalProvider(LocalDensity provides density, LocalBackdrop provides null) {
             val slide = remember { Animatable(1f) }

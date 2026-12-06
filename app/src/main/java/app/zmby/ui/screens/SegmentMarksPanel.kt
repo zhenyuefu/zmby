@@ -1,5 +1,6 @@
 package app.zmby.ui.screens
 
+import app.zmby.ui.components.RemoteDialog
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusGroup
@@ -46,7 +47,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.LocalContentColor
@@ -123,7 +123,7 @@ internal fun editorPlan(lookup: SegmentLookup?, effective: ManualMarks, runtime:
 @Composable
 fun SegmentMarksPanel(server: String, item: BaseItemDto, onDismiss: () -> Unit) {
     val density = LocalDensity.current
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    RemoteDialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         DialogDim(0.62f)
         CompositionLocalProvider(LocalDensity provides density, LocalBackdrop provides null, LocalNavEntry provides null) {
             SegmentMarksEditor(server, item, onDismiss)
@@ -317,7 +317,7 @@ private fun SourcePicker(
     val preferred = draft.sources[kind]
     val inherit = !draft.season && (season.time(kind) != null || kind in season.sources)
     val current = draft.time(kind)
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    RemoteDialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         DialogDim(0.62f)
         CompositionLocalProvider(LocalDensity provides density) {
             Column(Modifier.width(760.dp).dialogPanel(BoxShape).padding(36.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {

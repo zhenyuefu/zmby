@@ -20,6 +20,7 @@ enum class InputField(val source: String, val title: String, val label: String, 
     DanmuAppId("弹幕", "AppId", "AppId", singleLine = true),
     DanmuAppSecret("弹幕", "AppSecret", "AppSecret"),
     PublicMetaDbKey("PublicMetaDB", "API 密钥", "密钥"),
+    ServerLine("服务器", "添加线路", "新线路地址", singleLine = true),
     UserAgent("客户端身份", "自定义 User-Agent", "User-Agent", singleLine = true),
     VersionPattern("版本选择", "版本偏好正则", "正则", singleLine = true),
     ;
@@ -54,6 +55,7 @@ class InputSession(
     private val guard: ImportGuard = ImportGuard(clock),
     val code: String = (SecureRandom().nextInt(900_000) + 100_000).toString(),
     private val initialMirror: String = "",
+    private val lineContext: () -> String = { "" },
 ) {
     @Volatile private var active = false
     private val _expiresAt = MutableStateFlow(clock() + ImportSession.SESSION_MS)
@@ -109,7 +111,7 @@ class InputSession(
             }
         }
         when (suffix) {
-            "" -> if (ex.request.method == "POST") submit(ex) else ex.sendText(200, PhoneInputPage.html(field, initialMirror), "text/html; charset=utf-8")
+            "" -> if (ex.request.method == "POST") submit(ex) else ex.sendText(200, PhoneInputPage.html(field, initialMirror, lineContext()), "text/html; charset=utf-8")
             "ping" -> ping(ex)
             else -> ex.sendText(404, "not found\n")
         }
@@ -178,7 +180,7 @@ class InputSession(
         fun clean(raw: String, field: InputField): String = when (field) {
             // A pattern may contain spaces (「Dolby Vision」): only its first line, trimmed.
             InputField.UserAgent, InputField.VersionPattern -> raw.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }.orEmpty()
-            InputField.TmdbApiBase, InputField.DanmuApiBase, InputField.UpdateMirror -> raw.trim()
+            InputField.ServerLine, InputField.TmdbApiBase, InputField.DanmuApiBase, InputField.UpdateMirror -> raw.trim()
             else -> raw.filterNot { it.isWhitespace() }
         }
 

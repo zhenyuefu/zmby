@@ -428,8 +428,8 @@ internal fun VersionSection(
                     marks = { state.marks[it.key] ?: VersionMarks() },
                     isSelected = { it.key == selected?.key },
                     onFocusVersion = { v -> onPreview(v) },
-                    onClick = { v -> if (v.key == selected?.key) onPlay(v, false) else onSelect(v) },
-                    onPlayDisc = onPlay,
+                    onSelect = onSelect,
+                    onPlay = onPlay,
                     knownDiscs = knownDiscs,
                     onLine = { lineId -> app.registry.selectLine(group.server.id, lineId) },
                     modifier = Modifier.width(CARD_WIDTH).height(560.dp),
@@ -444,15 +444,15 @@ private val CardShape = RoundedCornerShape(28.dp)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ServerVersionCard(
+internal fun ServerVersionCard(
     group: VersionGroup,
     entry: ((Version) -> FocusRequester?)?,
     isDefault: (Version) -> Boolean,
     marks: (Version) -> VersionMarks,
     isSelected: (Version) -> Boolean,
     onFocusVersion: (Version) -> Unit,
-    onClick: (Version) -> Unit,
-    onPlayDisc: (Version, Boolean) -> Unit,
+    onSelect: (Version) -> Unit,
+    onPlay: (Version, Boolean) -> Unit,
     knownDiscs: Map<String, DiscFormat>,
     onLine: (String) -> Unit,
     modifier: Modifier,
@@ -496,7 +496,8 @@ private fun ServerVersionCard(
                         VersionTile(
                             v, marks(v), discFormat(v.source) ?: knownDiscs[v.key], isSelected(v), isDefault(v),
                             entry = entry?.invoke(v), onFocus = { onFocusVersion(v) },
-                            onClick = { onClick(v) }, onMenu = { onPlayDisc(v, true) },
+                            onClick = { if (isSelected(v)) onPlay(v, false) else onSelect(v) },
+                            onMenu = { onPlay(v, true) },
                         )
                     }
                 }

@@ -23,7 +23,6 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.tv.material3.LocalContentColor
@@ -73,7 +72,7 @@ internal fun QuickEpisodeDialog(
     val initial = visible.indexOfFirst { it.key == currentKey }.coerceAtLeast(0)
     val grid = rememberLazyGridState(initialFirstVisibleItemIndex = initial / QUICK_PICK_COLUMNS * QUICK_PICK_COLUMNS)
     val currentNumber = remember(currentKey) { episodes.firstOrNull { it.key == currentKey }?.item?.indexNumber }
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    RemoteDialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         DialogDim(0.62f)
         CompositionLocalProvider(LocalDensity provides density, LocalBackdrop provides null) {
             Column(Modifier.width(1240.dp).dialogPanel(RoundedCornerShape(40.dp)).padding(start = 48.dp, end = 48.dp, top = 44.dp, bottom = 40.dp),

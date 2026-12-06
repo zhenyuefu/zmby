@@ -26,7 +26,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.tv.material3.LocalContentColor
 import androidx.tv.material3.Text
@@ -165,7 +164,7 @@ internal fun EpisodeMappingDialog(
             } finally { busy = false }
         }
     }
-    Dialog(onDismissRequest = { if (!busy) onDismiss() }, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+    RemoteDialog(onDismissRequest = { if (!busy) onDismiss() }, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
       DialogDim(0.66f)
       CompositionLocalProvider(LocalDensity provides density, LocalBackdrop provides null) {
        ActionFeedbackHost(Modifier.fillMaxSize(), feedback, toastBottom = 24.dp) {

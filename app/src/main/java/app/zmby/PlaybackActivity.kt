@@ -77,6 +77,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import app.zmby.emby.MediaSourceInfo
+import app.zmby.ui.filterRemoteKeys
 import app.zmby.emby.ticksToMs
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
@@ -124,6 +125,7 @@ class PlaybackActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.filterRemoteKeys()
         setContent {
             ZmbyTheme {
                 Column(

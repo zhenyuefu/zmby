@@ -1,5 +1,6 @@
 package app.zmby.ui.screens
 
+import androidx.activity.compose.BackHandler
 import app.zmby.ui.screenModel
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -169,7 +170,10 @@ private fun SearchAsideHost(vm: SearchViewModel, keyA: FocusRequester, candidate
         mode = mode,
         onKey = { changeQuery(vm.query.value + it) },
         onSpace = { val q = vm.query.value; if (q.isNotEmpty() && !q.endsWith(' ')) changeQuery("$q ") },
-        onDelete = { changeQuery(vm.query.value.dropLast(1)) },
+        onDelete = {
+            val text = vm.query.value
+            if (text.isNotEmpty()) changeQuery(text.substring(0, text.offsetByCodePoints(text.length, -1)))
+        },
         onClear = { changeQuery("") },
         onMode = onMode,
         onSearch = vm::search,
@@ -292,7 +296,7 @@ private fun LooseChip(h: Hit, server: String, modifier: Modifier = Modifier, onC
 internal fun returnedLabel(returned: Int, total: Int): String = if (returned >= total) "$total 台全部返回" else "已返回 $returned 台，共 $total 台"
 
 @Composable
-private fun SearchAside(
+internal fun SearchAside(
     query: String,
     mode: KeyMode,
     onKey: (String) -> Unit,
@@ -307,6 +311,8 @@ private fun SearchAside(
     onPick: (Candidate) -> Unit,
 ) {
     val searchKey = remember { FocusRequester() }
+    var keyboardFocused by remember { mutableStateOf(false) }
+    BackHandler(enabled = keyboardFocused && query.isNotEmpty(), onBack = onDelete)
     // A new input starts at index zero instead of keeping a former candidate as the scroll anchor.
     val candidateList = remember(query, mode) { LazyListState() }
     var candidateFocused by remember { mutableStateOf(false) }
@@ -342,33 +348,38 @@ private fun SearchAside(
             )
             Text(if (mode == KeyMode.Pinyin) "拼音" else "ABC", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Z.textSecondary)
         }
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            val first = rememberInitialFocus(Unit)
-            KEYS.chunked(6).forEachIndexed { r, row ->
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    row.forEach { key ->
-                        val base = Modifier.weight(1f)
-                        val m = if (key == KEYS.first()) base.focusRequester(first).focusRequester(keyA) else base
-                        Key(key, m, fontSize = 26) { onKey(key) }
+        Column(
+            Modifier.onFocusChanged { keyboardFocused = it.hasFocus }.focusGroup(),
+            verticalArrangement = Arrangement.spacedBy(28.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                val first = rememberInitialFocus(Unit)
+                KEYS.chunked(6).forEachIndexed { r, row ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        row.forEach { key ->
+                            val base = Modifier.weight(1f)
+                            val m = if (key == KEYS.first()) base.focusRequester(first).focusRequester(keyA) else base
+                            Key(key, m, fontSize = 26) { onKey(key) }
+                        }
                     }
                 }
             }
-        }
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Key("空格", Modifier.weight(1f), onClick = onSpace)
-                Key("删除", Modifier.weight(1f), onClick = onDelete)
-                Key("清空", Modifier.weight(1f), onClick = onClear)
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                val downToCandidates = if (candidates.isNotEmpty()) Modifier.onPreviewKeyEvent {
-                    if (it.key == Key.DirectionDown) {
-                        if (it.type == KeyEventType.KeyDown) enterCandidates = true
-                        true
-                    } else false
-                } else Modifier
-                Key(if (mode == KeyMode.Pinyin) "切到 ABC" else "切到拼音", Modifier.weight(1f).then(downToCandidates), onClick = onMode)
-                Key("搜索", Modifier.weight(1f).focusRequester(searchKey).then(downToCandidates), onClick = onSearch)
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Key("空格", Modifier.weight(1f), onClick = onSpace)
+                    Key("删除", Modifier.weight(1f), onClick = onDelete)
+                    Key("清空", Modifier.weight(1f), onClick = onClear)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    val downToCandidates = if (candidates.isNotEmpty()) Modifier.onPreviewKeyEvent {
+                        if (it.key == Key.DirectionDown) {
+                            if (it.type == KeyEventType.KeyDown) enterCandidates = true
+                            true
+                        } else false
+                    } else Modifier
+                    Key(if (mode == KeyMode.Pinyin) "切到 ABC" else "切到拼音", Modifier.weight(1f).then(downToCandidates), onClick = onMode)
+                    Key("搜索", Modifier.weight(1f).focusRequester(searchKey).then(downToCandidates), onClick = onSearch)
+                }
             }
         }
         if (candidates.isNotEmpty()) CandidateColumn(

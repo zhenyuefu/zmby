@@ -32,6 +32,24 @@ class PhoneInputTest {
     }
     @After fun close() { session.close(); lan.stop() }
 
+    @Test fun phoneAddsALineToTheDisplayedServer() {
+        val reg = ServerRegistry(MemoryRegistryStore())
+        val line = ServerLine("l", "<主线路>", "https://demo.example/emby?token=hidden")
+        reg.add(ServerConfig("a", "家里", listOf(line), line.id, "u", "private-token"))
+        val input = InputSession(lan, InputField.ServerLine, { reg.addLine("a", it) }, {},
+            lineContext = { reg.get("a")!!.config.phoneLines() })
+        try {
+            input.open()
+            val page = call(input.code).second
+            assertTrue(page.contains("家里") && page.contains("&lt;主线路&gt; · https://demo.example/emby（当前）"))
+            assertFalse(page.contains("token=hidden") || page.contains("private-token"))
+            assertTrue(call(input.code, body = "ftp://invalid").second.contains("有效"))
+            assertTrue(call(input.code, body = "cdn.example:8096").second.contains(""""ok":true"""))
+            assertTrue(call(input.code, body = "cdn.example:8096").second.contains("已存在"))
+            assertTrue(call(input.code).second.contains("http://cdn.example:8096"))
+        } finally { input.close() }
+    }
+
     @Test fun `mirror form prefills public domain and commits only an accepted submission including empty`() {
         val field = InputField.UpdateMirror
         val input = InputSession(lan, field, { app.zmby.update.DownloadMirror.error(it) }, { saved += it },

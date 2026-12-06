@@ -18,6 +18,7 @@ import okhttp3.HttpUrl
 import okhttp3.Response
 import kotlin.coroutines.resumeWithException
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -95,6 +96,35 @@ class EmbyClient(
 
     suspend fun publicInfo(baseUrl: String, ua: UaSetting = UaSetting()): SystemInfoPublic =
         get(normalizeBaseUrl(baseUrl), null, "System/Info/Public", ua = ua)
+
+    private val discoveryHttp = http.newBuilder().followRedirects(false).build()
+
+    @Serializable
+    data class Domain(val name: String = "", val url: String = "")
+
+    @Serializable
+    private data class Domains(val ok: Boolean, val data: List<Domain>)
+
+    /** Optional emby_ext_domains endpoint. A missing extension does not affect server health or identity. */
+    suspend fun serverDomains(s: ServerSession): List<Domain> = withContext(Dispatchers.IO) {
+        val base = s.baseUrl.trimEnd('/')
+        val url = base.toHttpUrlOrNull() ?: return@withContext emptyList()
+        val path = if (url.pathSegments.lastOrNull().equals("emby", true)) "System/Ext/ServerDomains" else "emby/System/Ext/ServerDomains"
+        val request = request(base, s, path, identity(s)) {}.get().build()
+        try {
+            discoveryHttp.newCall(request).await().use { response ->
+                if (!response.isSuccessful) return@use emptyList()
+                val body = response.peekBody(65537)
+                if (body.contentLength() > 65536) return@use emptyList()
+                val result = json.decodeFromString<Domains>(body.string())
+                if (result.ok) result.data.filter { it.url.startsWith("https://", true) || it.url.startsWith("http://", true) } else emptyList()
+            }
+        } catch (_: IOException) {
+            emptyList()
+        } catch (_: kotlinx.serialization.SerializationException) {
+            emptyList()
+        }
+    }
 
     /**
      * Logs in; under [UaMode.Auto] a server that turns zmby away is tried once more as the official

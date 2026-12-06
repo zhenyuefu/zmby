@@ -44,7 +44,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Text
 import app.zmby.data.FavoriteSync
-import app.zmby.emby.EmbyClient
 import app.zmby.emby.UaSetting
 import app.zmby.emby.UaMode
 import app.zmby.data.LibraryView
@@ -172,7 +171,19 @@ private fun CardTitle(text: String, modifier: Modifier = Modifier) = Text(text, 
 private fun LinesCard(s: ServerStatus) {
     val app = LocalContext.current.zmby
     val scope = rememberCoroutineScope()
+    var phone by remember(s.id) { mutableStateOf(false) }
+    var error by remember(s.id) { mutableStateOf<String?>(null) }
+    val session = s.session
+    LaunchedEffect(session, s.enabled, s.config.needsLogin) {
+        if (s.enabled && !s.config.needsLogin && session.accessToken.isNotBlank()) {
+            kotlinx.coroutines.delay(350)
+            val domains = app.library.emby.serverDomains(session)
+            if (app.registry.mergeDomains(session, domains) > 0) app.library.measure(s.id)
+        }
+    }
     var adding by remember(s.id) { mutableStateOf(false) }
+    val addButton = remember(s.id) { FocusRequester() }
+    var restoreAddFocus by remember(s.id) { mutableStateOf(false) }
     var url by remember(s.id) { mutableStateOf("") }
     Column(Modifier.fillMaxWidth().groupCard(CardShape).padding(26.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(Modifier.padding(bottom = 10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -204,24 +215,47 @@ private fun LinesCard(s: ServerStatus) {
             }
         }
         if (adding) {
-            Field("新线路地址", url, { url = it }, KeyboardType.Uri, placeholder = "cdn.example.net:8096", last = true, onSubmit = {
-                if (url.isNotBlank()) {
-                    val normalized = runCatching { EmbyClient.normalizeBaseUrl(url) }.getOrNull()
-                    if (normalized != null) {
-                        app.registry.addLine(s.id, "线路 ${s.config.lines.size + 1}", normalized)
-                        scope.launch { app.library.measure(s.id) }
-                    }
-                }
-                url = ""
+            val focus = remember { FocusRequester() }
+            LaunchedEffect(Unit) { focus.requestWhenReady() }
+            val saveButton = remember { FocusRequester() }
+            fun closeEditor() {
+                restoreAddFocus = true
                 adding = false
-            })
+                url = ""
+                error = null
+            }
+            fun save() {
+                error = app.registry.addLine(s.id, url)
+                if (error == null) {
+                    closeEditor()
+                    scope.launch { app.library.measure(s.id) }
+                }
+            }
+            Box(Modifier.focusProperties { down = saveButton }) {
+                Field("新线路地址", url, { url = it; error = null }, KeyboardType.Uri,
+                    placeholder = "cdn.example.net:8096", last = true, onSubmit = ::save, initialFocus = focus)
+            }
+            error?.let { Text(it, color = Z.warn, fontSize = 18.sp) }
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                GlassButton("保存线路", ::save, Modifier.focusRequester(saveButton))
+                GlassButton("取消", ::closeEditor)
+            }
         } else {
-            SelectableRow({ adding = true }, showCheck = false, radius = 20.dp, padding = PaddingValues(horizontal = 20.dp, vertical = 14.dp), label = "添加线路") {
+            LaunchedEffect(restoreAddFocus) {
+                if (restoreAddFocus) {
+                    addButton.requestWhenReady()
+                    restoreAddFocus = false
+                }
+            }
+            SelectableRow({ phone = true }, Modifier.focusRequester(addButton), showCheck = false, radius = 20.dp, padding = PaddingValues(horizontal = 20.dp, vertical = 14.dp), label = "添加线路") {
                 Icon(Glyph.Plus, size = 22.dp, strokeWidth = 2.4f)
                 Text("添加线路", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
             }
         }
     }
+    if (phone) PhoneInputDialog(InputField.ServerLine, server = s.id,
+        onDismiss = { phone = false; scope.launch { app.library.measure(s.id) } },
+        onRemote = { phone = false; adding = true })
 }
 
 @Composable

@@ -26,6 +26,12 @@ internal object ConnectionText {
         return url.toString().removeSuffix("/")
     }
 
+    fun lineUrl(raw: String): String? {
+        val value = raw.trim()
+        if (value.isEmpty() || value.any { it.isWhitespace() || it in "?#\\" }) return null
+        return normalizeUrl(value)?.trimEnd('/')
+    }
+
     fun parse(text: String): List<ImportEntry> {
         val result = mutableListOf<ImportEntry>()
         var user: String? = null

@@ -6,10 +6,12 @@ package app.zmby.data
  * in the body of `POST /input/<code>`, when 「保存到电视」 is pressed.
  */
 internal object PhoneInputPage {
-    private fun esc(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace("\"", "&quot;")
+    private fun esc(s: String) = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
 
-    fun html(field: InputField, initialMirror: String = ""): String {
+    fun html(field: InputField, initialMirror: String = "", lineContext: String = ""): String {
         val mirror = field == InputField.UpdateMirror
+        val line = field == InputField.ServerLine
+        val context = if (line) """<section class="card" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(lineContext)}</section>""" else ""
         val presets = if (mirror) app.zmby.update.DownloadMirror.presets.joinToString(" ", prefix = "<div>快速填入 ", postfix = "</div>") {
             """<button type="button" class="btn" data-domain="${esc(it)}">${esc(it)}</button>"""
         } else ""
@@ -37,10 +39,11 @@ textarea.masked{-webkit-text-security:disc}textarea:focus{outline:2px solid #fff
 </style></head><body><main>
 <header><span class="brand">zmby</span><span class="tv"><span class="dot" id="dot"></span><span id="tv">正在连接电视…</span></span></header>
 <div><div class="src">${esc(field.source)}</div><h1>${esc(field.title)}</h1></div>
+$context
 <section class="card">$link
-<label><span>${esc(field.label)}</span><textarea id="v" class="${if (mirror) "" else "masked"}" rows="$rows" spellcheck="false" autocomplete="off" autocapitalize="none" aria-label="${esc(field.label)}">${if (mirror) esc(initialMirror) else ""}</textarea></label>
+<label><span>${esc(field.label)}</span><textarea id="v" class="${if (mirror || line) "" else "masked"}" rows="$rows" spellcheck="false" autocomplete="off" autocapitalize="none" aria-label="${esc(field.label)}">${if (mirror) esc(initialMirror) else ""}</textarea></label>
 $presets
-<div class="tools"><button class="btn" id="paste" type="button" hidden>粘贴</button><button class="btn" id="show" style="${if (mirror) "display:none" else ""}" type="button" aria-pressed="false">显示</button><button class="btn" id="clear" type="button">清空</button></div>
+<div class="tools"><button class="btn" id="paste" type="button" hidden>粘贴</button><button class="btn" id="show" style="${if (mirror || line) "display:none" else ""}" type="button" aria-pressed="false">显示</button><button class="btn" id="clear" type="button">清空</button></div>
 <div class="result" id="result" role="status" aria-live="polite"></div></section>
 <button class="primary" id="save" type="button" disabled>保存到电视</button><div class="foot">${esc(note)}</div>
 <script>

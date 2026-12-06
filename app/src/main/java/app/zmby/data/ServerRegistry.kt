@@ -15,6 +15,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.UUID
 
 /**
@@ -58,6 +59,16 @@ data class ServerConfig(
     val line: ServerLine get() = lines.firstOrNull { it.id == lineId } ?: lines.first()
 
     fun session(): ServerSession = ServerSession(line.url, userId, token, embyServerId, name, id = id, ua = ua)
+
+    internal fun phoneLines(): String = buildString {
+        append(name)
+        for (line in lines) {
+            val address = line.url.toHttpUrlOrNull()?.newBuilder()
+                ?.username("")?.password("")?.query(null)?.fragment(null)?.build()
+            append("\n${line.name} · ${address?.toString()?.trimEnd('/').orEmpty()}")
+            if (line.id == lineId) append("（当前）")
+        }
+    }
 
     /** Whether [url] is on one of this server's lines. */
     fun owns(url: String): Boolean = lines.any { url == it.url || url.startsWith(it.url.trimEnd('/') + "/") || url.startsWith(it.url.trimEnd('/') + "?") }
@@ -232,7 +243,35 @@ class ServerRegistry(
 
     fun selectLine(id: String, lineId: String) = update(id) { if (it.lines.any { l -> l.id == lineId }) it.copy(lineId = lineId) else it }
 
-    fun addLine(id: String, name: String, url: String) = update(id) { it.copy(lines = it.lines + ServerLine(newId(), name, url)) }
+    /** Returns a message suitable for both input screens, or null after adding the line. */
+    fun addLine(id: String, raw: String): String? = addLine(id, "", raw)
+
+    @Synchronized
+    fun addLine(id: String, name: String, raw: String): String? {
+        val config = get(id)?.config ?: return "这台服务器已删除"
+        val url = ConnectionText.lineUrl(raw) ?: return "请输入有效的 HTTP 或 HTTPS 线路地址"
+        if (config.lines.any { ConnectionText.lineUrl(it.url) == url }) return "这条线路已存在"
+        val line = ServerLine(newId(), name.ifBlank { "线路 ${config.lines.size + 1}" }, url)
+        update(id) { it.copy(lines = it.lines + line) }
+        return null
+    }
+
+    @Synchronized
+    fun mergeDomains(session: ServerSession, domains: List<app.zmby.emby.EmbyClient.Domain>): Int {
+        val config = get(session.id)?.config ?: return 0
+        if (!config.enabled || config.needsLogin || config.session() != session) return 0
+        val known = config.lines.mapTo(mutableSetOf()) { ConnectionText.lineUrl(it.url) }
+        val added = mutableListOf<ServerLine>()
+        for (domain in domains) {
+            val url = ConnectionText.lineUrl(domain.url) ?: continue
+            if (known.add(url)) {
+                val name = domain.name.trim().ifBlank { "线路 ${config.lines.size + added.size + 1}" }
+                added += ServerLine(newId(), name, url)
+            }
+        }
+        if (added.isNotEmpty()) update(session.id) { it.copy(lines = it.lines + added) }
+        return added.size
+    }
 
     /** 设置 › 网络: whether line [lineId] of server [id] goes through the proxy. */
     fun setLineProxy(id: String, lineId: String, on: Boolean) = update(id) { c ->
