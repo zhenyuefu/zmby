@@ -117,6 +117,7 @@ import app.zmby.ui.theme.detailCardScrollSpec
 import app.zmby.ui.theme.Mono
 import app.zmby.ui.theme.Z
 import app.zmby.zidoo.ZidooIntents
+import app.zmby.zidoo.ZidooPlayer
 import app.zmby.zidoo.ZidooTracks
 import app.zmby.zmby
 import kotlinx.coroutines.launch
@@ -197,6 +198,7 @@ class VersionsState(
     /** The versions to fall back on when [chosen] (null: the default) fails to start. */
     fun alternatesTo(chosen: Version?): List<app.zmby.playback.Alternate> {
         val first = chosen ?: default
+        if (first?.item?.seriesDisc != null) return emptyList()
         return ordered.filter { first == null || it.key != first.key }
             .take(MAX_ALTERNATES)
             .map { app.zmby.playback.Alternate(it.server.id, it.item, it.source.id, "${it.server.name} · ${versionTitle(it.source)}") }
@@ -309,7 +311,7 @@ internal fun HoldHintRow(hold: HoldHint) {
 }
 
 internal fun episodeSuffix(item: BaseItemDto): String =
-    if (item.type == "Episode") ":s%02d:e%02d".format(item.parentIndexNumber ?: 0, item.indexNumber ?: 0) else ""
+    item.seriesDisc?.let { ":${it.key}" } ?: if (item.type == "Episode") ":s%02d:e%02d".format(item.parentIndexNumber ?: 0, item.indexNumber ?: 0) + (item.rangeEnd?.let { "-$it" } ?: "") else ""
 
 /**
  * 版本: quality segments with their counts (empty tiers hidden), then one card per server. OK on a
@@ -335,6 +337,7 @@ internal fun VersionSection(
     val scope = rememberCoroutineScope()
     val knownDiscs by app.preparer.discFormats.collectAsStateWithLifecycle()
     LaunchedEffect(selected?.key, selected?.source, selected?.server?.config?.lineId) {
+        kotlinx.coroutines.delay(450)
         if (selected != null) app.registry.session(selected.server.id)?.let { session ->
             try {
                 app.preparer.inspectSelectedDisc(session, selected.item.id, selected.source)
@@ -494,7 +497,7 @@ internal fun ServerVersionCard(
                     .focusGroup(), contentPadding = PaddingValues(4.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     items(group.versions, key = { it.key }, contentType = { "version" }) { v ->
                         VersionTile(
-                            v, marks(v), discFormat(v.source) ?: knownDiscs[v.key], isSelected(v), isDefault(v),
+                            v, marks(v), discFormat(v.source) ?: knownDiscs[v.key] ?: DiscFormat.BluRay.takeIf { v.item.seriesDisc != null }, isSelected(v), isDefault(v),
                             lastInCard = v.key == group.versions.last().key,
                             entry = entry?.invoke(v), onFocus = { onFocusVersion(v) },
                             onClick = { if (isSelected(v)) onPlay(v, false) else onSelect(v) },
@@ -574,7 +577,10 @@ private fun VersionMetadata(v: Version, mark: VersionMarks, disc: DiscFormat?, i
             }
             formatSize(v.source.size)?.let { Text(it, fontSize = 17.sp, color = secondaryText()) }
         }
-        val badges = remember(v.source) { versionBadges(v.source) }
+        val badges = remember(v.source, v.item.episodeNumbers, v.item.seriesDisc) {
+            val span = v.item.seriesDisc?.label ?: v.item.rangeEnd?.let { "含第 ${v.item.episodeNumbers} 集" }
+            versionBadges(v.source) + listOfNotNull(span)
+        }
         if (badges.isNotEmpty()) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 badges.forEach { Badge(it) }
@@ -627,6 +633,36 @@ internal fun rememberEffectiveTracks(v: Version, choice: TrackChoice): Effective
     val subOn = (effective.subtitle ?: v.source.defaultSubtitleStreamIndex?.takeIf { it >= 0 } ?: ZidooTracks.SUBTITLE_OFF)
         .takeIf { idx -> idx !in unusable }
     return EffectiveTracks(audioOn, subOn, unusable)
+}
+
+/** Only the chosen version can warm playback data. Passing focus over a card is not a selection. */
+@Composable
+internal fun DetailPrefetch(selected: Version?, tracks: TrackChoice) {
+    val app = LocalContext.current.zmby
+    val enabled by app.settings.detailPrefetch.flow.collectAsStateWithLifecycle()
+    if (!enabled || selected == null) return
+    LaunchedEffect(selected.key, selected.source, selected.server.config.lineId, tracks.subtitle) {
+        kotlinx.coroutines.delay(800)
+        withContext(Dispatchers.IO) {
+            val id = selected.server.id
+            val session = app.registry.session(id) ?: return@withContext
+            if (ZidooIntents.installedPlayer(app)?.subtitles == ZidooPlayer.SubtitleDelivery.LocalStrm) {
+                try {
+                    app.preparer.prefetchSubtitle(session, selected.item, selected.source, tracks,
+                        app.settings.subtitleLanguage.value, app.settings.preferStyledSubtitles.value)
+                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (_: Exception) { ZLog.d("Versions", "subtitle warmup unavailable") }
+            }
+            val endpoint = app.danmuEndpoint()
+            if (app.settings.danmu.value && endpoint.enabled) {
+                try {
+                    val query = app.danmuQueries.query(id, selected.item)
+                    app.danmu.load(endpoint, "$id:${selected.item.id}", selected.item, app.settings.danmuRows.value, query, app.danmuQueries::enrich)
+                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (_: Exception) { ZLog.d("Versions", "comment warmup unavailable") }
+            }
+        }
+    }
 }
 
 /** 音轨与字幕: audio, subtitle and file cards for one version (columns 1 : 1 : 1.2). */

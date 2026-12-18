@@ -117,6 +117,9 @@ class ZidooStatusApi(
 
     override suspend fun status(): ZidooStatus? = get("ZidooVideoPlay/getPlayStatus")?.let(ZidooStatus::parse)
 
+    suspend fun setPlaying(playing: Boolean): Boolean =
+        get("ZidooVideoPlay/changeStatus?status=${if (playing) 1 else 0}")?.let(::isOk) ?: false
+
     // The parameter really is spelled "positon".
     override suspend fun seekTo(positionMs: Long): Boolean =
         get("ZidooVideoPlay/seekTo?positon=${positionMs.coerceAtLeast(0)}")?.let(::isOk) ?: false

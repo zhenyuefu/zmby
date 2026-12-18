@@ -1,7 +1,6 @@
 package app.zmby.playback
 
 import app.zmby.data.MemoryCapsStore
-import app.zmby.data.Override
 import app.zmby.emby.BaseItemDto
 import app.zmby.emby.ClientInfo
 import app.zmby.emby.EmbyClient
@@ -16,7 +15,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ProxiedPlaybackTest {
-    @Test fun `a proxied line plays through the relay even when the relay is off`() = runTest {
+    @Test fun `only a proxied ordinary line starts on relay`() = runTest {
         val server = MockWebServer()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when {
@@ -32,14 +31,14 @@ class ProxiedPlaybackTest {
             val client = EmbyClient(http, ClientInfo(device = "test", deviceId = "test", version = "test", officialAgent = "Dalvik/test"))
             val caps = MemoryCapsStore()
             val session = ServerSession(server.url("/").toString(), "user", "token")
-            caps.update(session.capsKey) { it.copy(relay = Override.Off, rangePrefix = "", streamCheckedAt = System.currentTimeMillis()) }
+            caps.update(session.capsKey) { it.copy(rangePrefix = "", streamCheckedAt = System.currentTimeMillis()) }
             val item = BaseItemDto(id = "item")
             for (proxied in listOf(false, true)) {
                 val preparer = PlaybackPreparer(client, StreamProbe(http, "zmby/test"), caps, relay, proxied = { proxied && it.startsWith(server.url("/").toString()) })
                 val p = preparer.prepare(session, item, 0, "a")
                 try {
                     assertEquals(proxied, p.launch.uri.startsWith("http://127.0.0.1:") && !p.launch.uri.startsWith(server.url("/").toString()))
-                    assertNull(p.retryWithRelay)
+                    assertEquals(!proxied, p.retryWithRelay != null)
                 } finally { p.releaseRelay() }
             }
         } finally {

@@ -1,7 +1,6 @@
 package app.zmby.emby
 
 import app.zmby.data.MemoryRegistryStore
-import app.zmby.data.Override
 import app.zmby.data.ServerCaps
 import app.zmby.data.ServerConfig
 import app.zmby.data.ServerLine
@@ -184,11 +183,10 @@ class ClientIdentityTest {
         assertEquals(UaMode.Zmby, UaSetting(mode = UaMode.Zmby, detected = UaMode.Official).effective)
         assertFalse(UaSetting(mode = UaMode.Official).canFallBack)
 
-        // Identity and redirects never preselect relay, including fixed official/custom identity.
+        // Only the video observations matter. Login identity is not an input to routing.
         for (redirect in listOf(null, false, true)) {
-            assertFalse(PlaybackPreparer.usesRelay(ServerCaps(redirects = redirect)))
-            assertFalse(PlaybackPreparer.usesRelay(ServerCaps(relay = Override.Off, redirects = redirect)))
-            assertTrue(PlaybackPreparer.usesRelay(ServerCaps(relay = Override.On, redirects = redirect)))
+            val profile = PlaybackPreparer.chooseProfile(ServerCaps(redirects = redirect), MediaSourceInfo("v"), null, null)
+            assertEquals(redirect == true, profile.preferRelay)
         }
     }
 

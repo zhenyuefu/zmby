@@ -125,6 +125,7 @@ internal fun Field(
     height: androidx.compose.ui.unit.Dp = 72.dp,
     fontSize: Int = 26,
     leading: app.zmby.ui.components.Glyph? = null,
+    trailingLabel: String? = null,
 ) {
     var editing by remember { mutableStateOf(false) }
     val box = remember { FocusRequester() }
@@ -169,7 +170,7 @@ internal fun Field(
                     ),
                     visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
                     modifier = Modifier
-                        .fillMaxWidth()
+                        .weight(1f)
                         .focusRequester(input)
                         // onFocusChanged also fires once before the field gets focus; only a real loss ends editing.
                         .onFocusChanged { if (it.isFocused) hadFocus = true else if (hadFocus) editing = false }
@@ -183,6 +184,7 @@ internal fun Field(
                             }
                         },
                 )
+                trailingLabel?.let { Text(it, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Z.textSecondary) }
               }
             }
         } else {
@@ -194,7 +196,8 @@ internal fun Field(
                 ) {
                     if (leading != null) app.zmby.ui.components.Icon(leading, size = 24.dp, strokeWidth = 2.2f)
                     val shown = if (secret) "•".repeat(value.length) else value
-                    Text(shown.ifEmpty { placeholder }, style = style, color = if (shown.isEmpty()) Z.textTertiary else Z.textPrimary, maxLines = 1)
+                    Text(shown.ifEmpty { placeholder }, modifier = Modifier.weight(1f), style = style, color = if (shown.isEmpty()) Z.textTertiary else Z.textPrimary, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                    trailingLabel?.let { Text(it, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Z.textSecondary) }
                 }
             }
         }

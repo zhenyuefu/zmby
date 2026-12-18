@@ -35,7 +35,7 @@ internal fun rememberCatalogVersions(
     val input = CatalogVersionLookup.Input(work, episode, resources, refresh, initial, manual, lookUp, directoryPending)
     SideEffect { lookup.update(input) }
     val tagged by lookup.state.collectAsStateWithLifecycle()
-    val identity = catalogVersionKey(work, episode)
+    val identity = input.lookupKey
     // Until the holder has caught up with another episode, its versions are worked out here once.
     return tagged?.takeIf { it.identity == identity }?.value ?: remember(identity) { lookup.computeNow(input) }
 }

@@ -16,10 +16,11 @@ import javax.crypto.spec.SecretKeySpec
 data class BackupOptions(val accounts: Boolean = true, val tokens: Boolean = true, val serverSettings: Boolean = true, val appSettings: Boolean = false)
 @Serializable
 data class BackupServer(
-    val config: ServerConfig, val homeOff: List<String> = emptyList(), val searchOff: List<String> = emptyList(), val relay: String = "Auto", val pinyin: String = "Auto",
+    val config: ServerConfig, val homeOff: List<String> = emptyList(), val searchOff: List<String> = emptyList(), val pinyin: String = "Auto",
     val sources: Map<String,Boolean> = emptyMap(),
     /** This server's place (from 1) in each feature sorted by hand ([BackupContent.sortedFeatures]); older backups have none. */
     val sourceOrder: Map<String,Int> = emptyMap(),
+    val streamProfile: StreamProfile = StreamProfile.Auto,
 )
 @Serializable
 data class BackupProvider(val key: String, val enabled: Boolean, val order: Int)
@@ -53,7 +54,8 @@ object BackupCodec {
             val clean = if (options.serverSettings) c else ServerConfig(c.id, c.name, c.lines, c.lineId, c.userId, c.token, c.userName, c.embyServerId)
             row.copy(config = clean.copy(token = if (options.tokens) c.token else "", userId = if (options.accounts || options.tokens) c.userId else "", userName = c.userName.takeIf { options.accounts }),
                 homeOff = row.homeOff.takeIf { options.serverSettings }.orEmpty(), searchOff = row.searchOff.takeIf { options.serverSettings }.orEmpty(),
-                relay = if (options.serverSettings) row.relay else "Auto", pinyin = if (options.serverSettings) row.pinyin else "Auto", sources = row.sources.takeIf { options.serverSettings }.orEmpty())
+                streamProfile = if (options.serverSettings) row.streamProfile else StreamProfile.Auto,
+                pinyin = if (options.serverSettings) row.pinyin else "Auto", sources = row.sources.takeIf { options.serverSettings }.orEmpty())
         }, settings = if (options.appSettings) content.settings else JsonObject(emptyMap()), options = options, providers = content.providers.takeIf { options.appSettings }.orEmpty())
         val containsCredentials = sanitized.servers.any { it.config.token.isNotBlank() } || sanitized.settings.any { (k,v) -> (k.contains("token") || k.contains("key")) && v.jsonPrimitive.content.isNotBlank() }
         require(!options.tokens || password.length >= 8) { "包含令牌时，备份密码至少需要 8 位" }
@@ -116,7 +118,7 @@ object BackupCodec {
             val c = row.config
             require(c.id.isNotBlank() && c.id != "catalog" && c.id.length <= 128 && c.lines.size in 1..64 && c.lines.map { it.id }.distinct().size == c.lines.size && c.lines.any { it.id == c.lineId }) { "备份线路无效" }
             require(c.lines.all { ConnectionText.normalizeUrl(it.url) != null }) { "备份包含无效地址" }
-            require(row.relay in Override.entries.map { it.name } && row.pinyin in Override.entries.map { it.name }) { "备份设置无效" }
+            require(row.pinyin in Override.entries.map { it.name }) { "备份设置无效" }
         }
     }
 }

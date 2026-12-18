@@ -36,7 +36,7 @@ internal fun proxyNote(kind: ProxyKind, address: String): String? = when {
  * by one. Nothing else changes route; the choices take effect on the next connection.
  */
 @Composable
-internal fun NetworkSettings() {
+internal fun NetworkSettings(remoteRow: androidx.compose.ui.focus.FocusRequester) {
     val app = LocalContext.current.zmby
     val settings = app.settings
     val kind by settings.proxyKind.flow.collectAsStateWithLifecycle()
@@ -47,6 +47,7 @@ internal fun NetworkSettings() {
     val servers by app.registry.lineup.collectAsStateWithLifecycle()
     val apis = ProxyApi.parse(apisRaw)
     val note = proxyNote(kind, address)
+    PhoneRemoteSetting(remoteRow)
     SettingsGroup("代理服务器") {
         ChoiceSetting("代理类型", ProxyKind.entries.map { it.label }, kind.ordinal, { settings.proxyKind.set(ProxyKind.entries[it]) }, sub = note, warn = true)
         TextSetting("地址", address, null, save = { v ->

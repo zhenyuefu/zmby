@@ -11,6 +11,28 @@ class BackupCodecTest {
     private val content = BackupContent(listOf(BackupServer(server,homeOff = listOf("movies"))))
     private val password = "test-password-123"
 
+    @Test fun oldTransportOverridesAreIgnoredAndNeverReexported() {
+        for (old in listOf("On", "Off")) {
+            val json = BackupCodec.json
+            val raw = """{"relay":"$old","config":${json.encodeToString(ServerConfig.serializer(), server)}}"""
+            val row = json.decodeFromString(BackupServer.serializer(), raw)
+            assertEquals(StreamProfile.Auto, row.streamProfile)
+            assertFalse(json.encodeToString(BackupServer.serializer(), row).contains("\"relay\""))
+            val caps = json.decodeFromString(ServerCaps.serializer(), """{"relay":"$old","pinyinOverride":"On"}""")
+            assertEquals(StreamProfile.Auto, caps.streamProfile)
+            assertTrue(caps.supportsPinyin)
+        }
+    }
+
+    @Test fun streamProfileFollowsServerSettings() {
+        val data = content.copy(servers = listOf(BackupServer(server, streamProfile = StreamProfile.Cloud)))
+        for (include in listOf(true, false)) {
+            val encoded = BackupCodec.encode(data, BackupOptions(serverSettings = include), password, "TV")
+            assertEquals(if (include) StreamProfile.Cloud else StreamProfile.Auto,
+                BackupCodec.decode(encoded, password).servers.single().streamProfile)
+        }
+    }
+
     @Test fun `encrypted backup authenticates all header fields and hides names addresses tokens`() {
         val options = BackupOptions()
         val encoded = BackupCodec.encode(content,options,password,"Mock TV",123)

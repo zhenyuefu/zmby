@@ -55,6 +55,7 @@ import app.zmby.segments.SkipMode
 import app.zmby.overlay.OverlayPermission
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import app.zmby.data.CacheLimits
+import app.zmby.data.StreamBuffer
 import coil.imageLoader
 import app.zmby.data.QualityPreference
 import app.zmby.aggregate.VersionPrefs
@@ -81,7 +82,7 @@ import kotlinx.coroutines.withContext
 private enum class Category(val label: String, val glyph: Glyph, val value: String) {
     Playback("播放", Glyph.Play, "Zidoo"), Metadata("影视资料", Glyph.Film, "TMDB · Bangumi"),
     Home("首页", Glyph.Home, "主推 · 媒体库"), Servers("服务器与来源", Glyph.Servers, "连接 · 聚合"),
-    Network("网络", Glyph.Globe, "代理服务器"), Cache("缓存", Glyph.Stack, "资料 · 图片"), About("关于", Glyph.Info, "zmby")
+    Network("网络", Glyph.Globe, "手机遥控 · 代理服务器"), Cache("缓存", Glyph.Stack, "资料 · 图片"), About("关于", Glyph.Info, "zmby")
 }
 
 /** Settings.dc.html: categories on the left (moving onto one shows it), grouped rows on the right. */
@@ -90,6 +91,7 @@ fun SettingsScreen(nav: Nav) {
     var category by rememberSaveable { mutableStateOf(Category.Playback) }
     // 版本偏好 (ui-spec §2.22) opens inside 播放: the left column keeps 播放 selected.
     var qualityOpen by rememberSaveable { mutableStateOf(false) }
+    val remoteRow = remember { FocusRequester() }
     val qualityRow = remember { FocusRequester() }
     var qualityClosed by remember { androidx.compose.runtime.mutableIntStateOf(0) }
     LaunchedEffect(qualityClosed) { if (qualityClosed > 0) { awaitFrame(); runCatching { qualityRow.requestFocus() } } }
@@ -116,9 +118,14 @@ fun SettingsScreen(nav: Nav) {
                     SelectableRow(
                         onClick = {
                             category = c
-                            scope.launch { awaitFrame(); focus.moveFocus(FocusDirection.Right) }
+                            scope.launch {
+                                awaitFrame()
+                                if (c == Category.Network) remoteRow.requestWhenReady() else focus.moveFocus(FocusDirection.Right)
+                            }
                         },
-                        modifier = Modifier.focusRequester(requesters.getValue(c)).then(if (c == category) Modifier.focusRequester(initial) else Modifier).height(88.dp),
+                        modifier = Modifier.focusRequester(requesters.getValue(c))
+                            .focusProperties { if (c == Category.Network && category == c) right = remoteRow }
+                            .then(if (c == category) Modifier.focusRequester(initial) else Modifier).height(88.dp),
                         selected = c == category,
                         showCheck = false,
                         radius = 20.dp,
@@ -153,7 +160,7 @@ fun SettingsScreen(nav: Nav) {
                 Category.Playback -> { Playback(nav, qualityRow, onQuality = { qualityOpen = true }); Tracks(); General(nav) }
                 Category.Home -> { HomeRows(nav); Appearance() }
                 Category.Servers -> { ServersSummary(nav); Sources(nav) }
-                Category.Network -> NetworkSettings()
+                Category.Network -> NetworkSettings(remoteRow)
                 Category.About -> About()
             }
           }
@@ -537,6 +544,17 @@ private fun CacheSettings() {
             ChoiceSetting("图片上限", CacheLimits.imagesMb.map(CacheLimits::label), CacheLimits.imagesMb.indexOf(imageLimit),
                 { app.settings.imageCacheMb.set(CacheLimits.imagesMb[it]) })
         }
+    }
+    val details by app.settings.detailPrefetch.flow.collectAsStateWithLifecycle()
+    val next by app.settings.nextPrefetch.flow.collectAsStateWithLifecycle()
+    val buffer by app.settings.streamBuffer.flow.collectAsStateWithLifecycle()
+    SettingsGroup("播放预取") {
+        ToggleSetting("详情页预取", details, { app.settings.detailPrefetch.set(!details) },
+            sub = "选定版本后预取可用的外挂字幕和弹幕，不提前播放视频")
+        ToggleSetting("下集预取", next, { app.settings.nextPrefetch.set(!next) },
+            sub = "开启下一集提示后，提前查找下集、字幕、弹幕和片段。关闭后在看完时查找")
+        ChoiceSetting("视频预读上限", StreamBuffer.entries.map { "${it.mib} MiB" }, buffer.ordinal,
+            { app.settings.streamBuffer.set(StreamBuffer.entries[it]) }, sub = "用于网盘稳控、海外 Emby 和高码率分片，仅占用内存，下次播放生效")
     }
     SettingsGroup("资源查找") {
         ValueSetting("版本与剧集目录", "6 小时", glyph = Glyph.Clock)

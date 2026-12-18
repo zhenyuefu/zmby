@@ -72,6 +72,7 @@ import app.zmby.ui.play
 import app.zmby.ui.screenModel
 import app.zmby.ui.theme.Z
 import app.zmby.zmby
+import app.zmby.media.isDiscImage
 import java.time.Instant
 import java.time.ZoneId
 import kotlinx.coroutines.launch
@@ -195,6 +196,7 @@ internal fun WatchingMenuHost(card: WatchCard?, nav: Nav, vm: HomeViewModel, onC
                 card.target?.item?.indexNumber.takeIf { card.target?.item?.type == "Episode" },
                 played = true,
                 server = card.target?.server?.let { app.registry.get(it)?.name },
+                end = card.target?.item?.rangeEnd,
             ) + if (unsynced > 0) " · 已存本地，$unsynced 台尚未同步" else "")
         }
     }
@@ -252,7 +254,10 @@ private fun WatchingCard(card: WatchCard, title: String, now: Long, onClick: () 
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Icon(Glyph.Play, size = 22.dp)
+                    if (card.shown.item.rangeEnd != null && card.shown.item.mediaSources.any(::isDiscImage)) {
+                        Icon(Glyph.Disc, size = 22.dp)
+                        Text("多集原盘", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                    } else Icon(Glyph.Play, size = 22.dp)
                     if (card.state == WatchState.Resume) {
                         ProgressBar(card.progress, Modifier.width(120.dp))
                         Text("${(card.progress * 100).toInt()}%", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
@@ -358,7 +363,7 @@ internal fun rememberWatchingPlayback(nav: Nav): (WatchCard) -> Unit {
 }
 
 /** 「第 1 季第 7 集」. */
-private fun episodeLabel(card: WatchCard): String? = card.slot?.let { "第 ${it.season} 季第 ${it.episode} 集" }
+private fun episodeLabel(card: WatchCard): String? = card.slot?.let { "第 ${it.season} 季第 ${it.numbers} 集" }
 
 /** 「1 小时前 · 朋友的服 · 2 台」. */
 private fun whereLine(card: WatchCard, now: Long, server: String?): String =
@@ -380,16 +385,16 @@ private fun stateLine(card: WatchCard): String {
 
 /** The home card's line: 「继续 · 剩余 18 分钟」「下一集 · 未开始」「等待更新 · 第 8 集 11 月 7 日」. */
 private fun rowLine(card: WatchCard): String = when (card.state) {
-    WatchState.Resume -> listOfNotNull("继续", card.slot?.let { "S${it.season} E${it.episode}" },
+    WatchState.Resume -> listOfNotNull("继续", card.slot?.let { "S${it.season} E${it.numbers}" },
         card.shown.item.runtimeMs?.let { formatDuration(it - card.startMs) }?.let { "剩余 $it" }).joinToString(" · ")
-    WatchState.Next -> listOfNotNull("下一集", card.slot?.let { "S${it.season} E${it.episode}" }, "未开始").joinToString(" · ")
+    WatchState.Next -> listOfNotNull("下一集", card.slot?.let { "S${it.season} E${it.numbers}" }, "未开始").joinToString(" · ")
     WatchState.Waiting -> waitingLine(card)
 }
 
 private fun waitingLine(card: WatchCard): String {
     val date = card.airDate?.let(WatchingMerge::time)?.let { Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate() }
         ?.let { "${it.monthValue} 月 ${it.dayOfMonth} 日" }
-    val episode = card.slot?.let { "第 ${it.episode} 集" }
+    val episode = card.slot?.let { "第 ${it.numbers} 集" }
     return listOfNotNull("等待更新", listOfNotNull(episode, date).joinToString(" ").ifEmpty { null }).joinToString(" · ")
 }
 

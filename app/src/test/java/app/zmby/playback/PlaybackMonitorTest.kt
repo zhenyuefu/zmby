@@ -15,6 +15,55 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PlaybackMonitorTest {
+    @Test fun phoneControlsNeedRecentStatusFromThisPlayback() = runTest {
+        val player = FakePlayer().apply { status = playing(1_000) }
+        val monitor = PlaybackMonitor(player, Recorder(), 0, 9_000_000, reportScope = this,
+            now = { testScheduler.currentTime })
+        assertEquals(null, monitor.remoteSample())
+        val job = launch { monitor.watch() }
+        advanceTimeBy(500)
+        assertEquals(1_000L, monitor.remoteSample()?.positionMs)
+        player.status = null
+        advanceTimeBy(1000)
+        assertEquals(null, monitor.remoteSample())
+        player.status = playing(2_000)
+        advanceTimeBy(1000)
+        assertEquals(2_000L, monitor.remoteSample()?.positionMs)
+        player.status = playing(4_000, "different")
+        advanceTimeBy(1000)
+        assertEquals(null, monitor.remoteSample())
+        job.cancel()
+        monitor.finish(null)
+    }
+
+    @Test fun warmsNextDetailsOnlyOnceInTheFinalTwoMinutes() = runTest {
+        var count = 0
+        val player = FakePlayer().apply { status = playing(1_000) }
+        val monitor = PlaybackMonitor(player, Recorder(), 0, 9_000_000, reportScope = this, nearEnd = { count++ })
+        val job = launch { monitor.watch() }
+        advanceTimeBy(2_000)
+        assertEquals(0, count)
+        player.status = playing(8_900_000)
+        advanceTimeBy(4_000)
+        assertEquals(1, count)
+        job.cancel()
+        monitor.finish(null)
+    }
+
+    @Test fun oneTitleFinishingDoesNotReportTheDiscWatched() = runTest {
+        val player = FakePlayer().apply { status = playing(1000).copy(durationMs = 2_400_000) }
+        val reporter = Recorder()
+        val config = MonitorConfig.forDisc(app.zmby.media.DiscFormat.Iso, bluRayMenu = true, multiEpisode = true)
+        val monitor = PlaybackMonitor(player, reporter, 0, 9_600_000, config = config, reportScope = this,
+            now = { testScheduler.currentTime })
+        val job = launch { monitor.watch() }
+        advanceTimeBy(12_000)
+        assertTrue(monitor.started)
+        job.cancel()
+        assertEquals(PlaybackOutcome(null, false), monitor.finish(ZidooResult(2_400_000, 2_400_000, "playback_completion")))
+        assertTrue(reporter.events.isEmpty())
+    }
+
     @Test fun discMenuWaitsForTheFeatureAndIgnoresMenuProgress() = runTest {
         val disc = app.zmby.emby.MediaSourceInfo("disc", container = "blurayiso")
         val config = MonitorConfig.forDisc(app.zmby.media.discFormat(disc), bluRayMenu = true)

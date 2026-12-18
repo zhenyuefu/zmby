@@ -33,6 +33,7 @@ import app.zmby.media.episodeName
 import app.zmby.playback.matchesPlaybackAttempt
 import app.zmby.playback.NextEpisodePrefetch
 import app.zmby.playback.EpisodeContinuation
+import app.zmby.data.StreamProfile
 import app.zmby.playback.PreparedPlayback
 import app.zmby.playback.PlaybackMonitor
 import app.zmby.playback.SubtitlePrepareException
@@ -104,7 +105,7 @@ class PlaybackActivity : ComponentActivity() {
     /** Up Next: seconds left before the next episode plays by itself; null when not counting. */
     private val countdown = mutableStateOf<Int?>(null)
     /** 播放失败自动换源: the other versions in default order, and which were tried. */
-    private var bluRayMenu = false
+    private var bluRayMenu: Boolean? = null
     private var alternates: List<Alternate> = emptyList()
     /** The same film or episode on other servers, as the screen matched it (观看进度回写). */
     private var copies: List<ServerItem> = emptyList()
@@ -158,7 +159,7 @@ class PlaybackActivity : ComponentActivity() {
             }
         }
         // After a recreation the player is already running; just wait for its result.
-        bluRayMenu = intent.getBooleanExtra(EXTRA_BLURAY_MENU, false)
+        bluRayMenu = intent.getBooleanExtra(EXTRA_BLURAY_MENU, false).takeIf { intent.hasExtra(EXTRA_BLURAY_MENU) }
         if (savedInstanceState?.getBoolean(KEY_LAUNCHED) == true) return
         server = intent.getStringExtra(EXTRA_SERVER).orEmpty()
         val tracks = TrackChoice(
@@ -248,22 +249,25 @@ class PlaybackActivity : ComponentActivity() {
         next.value = null
         // A new episode: its own versions are not known here, so nothing to fall back on.
         alternates = emptyList()
-        bluRayMenu = false
+        bluRayMenu = null
         copies = emptyList()
         tried.clear()
         requestedStartMs = ep.resumeMs
         lifecycleScope.launch {
-            val full = try { zmby.library.item(server, ep.id) }
+            val full = try {
+                if (zmby.settings.nextPrefetch.value) zmby.library.nextDetail(server, ep.id)
+                else zmby.library.item(server, ep.id)
+            }
             catch (e: kotlinx.coroutines.CancellationException) { throw e }
             catch (_: Exception) { ep }
-            val ref = ServerItem(server, full)
+            val ref = ServerItem(server, full.withEpisodeNumbersFrom(ep))
             val local = withContext(Dispatchers.Default) {
                 val refs = listOf(ref)
                 val fromWatching = WatchingMerge.resumeFor(zmby.homeLocalRows.rows.value.watching, refs)
                 val candidates = zmby.store.playbackCopies(refs, refs).first() + refs + listOfNotNull(fromWatching)
                 WatchingMerge.latestPlayback(candidates, zmby.sources.watchOrder.first())
             }
-            val nextItem = full.withSharedPlayback(local)
+            val nextItem = ref.item.withSharedPlayback(local)
             requestedStartMs = nextItem.resumeMs
             start(nextItem, requestedStartMs, null, TrackChoice(), carried)
         }
@@ -307,7 +311,8 @@ class PlaybackActivity : ComponentActivity() {
         val versionHint = item.mediaSources.firstOrNull { it.id == sourceId }
             ?: carriedVersion ?: item.mediaSources.firstOrNull { it.supportsDirectPlay || it.supportsDirectStream }
         // Start the next episode's lookup and both downloads beside this episode's preparation.
-        val earlyNext = prefetchNext(item, playServer, versionHint)
+        val earlyNext = if (app.library.capsOf(playServer).streamProfile == StreamProfile.Standard)
+            prefetchNext(item, playServer, versionHint) else null
         nextPrefetch = earlyNext
         // 播放浮层 (ui-spec §2.16): only when switched on and allowed; otherwise skips stay automatic.
         val overlayOn = app.settings.playbackOverlay.value && OverlayPermission.granted(this)
@@ -317,6 +322,7 @@ class PlaybackActivity : ComponentActivity() {
         val playedVersion = kotlinx.coroutines.CompletableDeferred<MediaSourceInfo?>()
         val plan = app.appScope.async(Dispatchers.IO) {
             runCatching {
+                if (item.groupedResource) return@runCatching null
                 val early = app.segmentPlan(playServer, item, askedVersion)
                 val played = withTimeoutOrNull(VERSION_WAIT_MS) { playedVersion.await() }
                 if (played == null || sameCut(played, askedVersion, item)) early else app.segmentPlan(playServer, item, played)
@@ -339,7 +345,7 @@ class PlaybackActivity : ComponentActivity() {
         // an ASS for com.zidoo.player (local STRM); any other player, or the overlay mode, draws them
         // on the overlay once ready.
         val delivery = ZidooIntents.installedPlayer(this)?.subtitles ?: ZidooPlayer.SubtitleDelivery.IntentExtras
-        val danmuWanted = app.settings.danmu.value && danmuEndpoint.enabled
+        val danmuWanted = !item.groupedResource && app.settings.danmu.value && danmuEndpoint.enabled
         val danmuAsSubtitle = danmuWanted && danmuSubtitleMode(app.settings.danmuMode.value, delivery)
         if (danmuWanted && app.settings.danmuMode.value == DanmuMode.Subtitle && !danmuAsSubtitle) {
             ZLog.i(TAG, "弹幕 as subtitle needs com.zidoo.player; ${if (overlayOn) "using the overlay" else "no 弹幕 this time"}")
@@ -408,7 +414,7 @@ class PlaybackActivity : ComponentActivity() {
             val hintFromCurrentItem = item.mediaSources.any { it.id == versionHint?.id }
             val sameRelease = actual == null || versionHint?.id == actual.id || !hintFromCurrentItem && versionHint != null &&
                 withContext(Dispatchers.Default) { EpisodeContinuation.score(versionHint, actual) >= 128 }
-            val nextTask = if (sameRelease) earlyNext else {
+            val nextTask = if (sameRelease && earlyNext != null) earlyNext else {
                 earlyNext?.cancel()
                 prefetchNext(item, playServer, actual).also { nextPrefetch = it }
             }
@@ -449,7 +455,7 @@ class PlaybackActivity : ComponentActivity() {
                 ZidooIntents.genericIntent(prepared.launch)
             }
             val monitor = PlaybackMonitor(app.zidooStatus, prepared.reporter, prepared.startPositionMs, prepared.runtimeMs, percent,
-                config = MonitorConfig.forDisc(prepared.disc, bluRayMenu), skipper = skipper,
+                config = MonitorConfig.forDisc(prepared.disc, prepared.menu, item.groupedResource), skipper = skipper,
                 acceptsStatus = { status -> matchesPlaybackAttempt(status, beforeLaunch, prepared.statusPaths) },
                 onStarted = {
                     prepared.selection?.let { selection ->
@@ -461,6 +467,21 @@ class PlaybackActivity : ComponentActivity() {
                 session = app.playSessions.sink(playServer, item),
                 overlay = overlay,
                 reportScope = app.appScope,
+                nearEnd = {
+                    if (nextTask != null) lifecycleScope.launch(Dispatchers.IO) {
+                        val ep = nextTask.ready.await()?.episode ?: return@launch
+                        if (app.registry.session(playServer) != session) return@launch
+                        try {
+                            val full = app.library.nextDetail(playServer, ep.id)
+                            if (delivery != ZidooPlayer.SubtitleDelivery.LocalStrm) return@launch
+                            val source = EpisodeContinuation.source(full.mediaSources, prepared.version)
+                                ?: full.mediaSources.firstOrNull() ?: return@launch
+                            app.preparer.prefetchSubtitle(session, full, source, TrackChoice(),
+                                prepared.languages?.subtitle ?: app.settings.subtitleLanguage.value, app.settings.preferStyledSubtitles.value)
+                        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                        catch (_: Exception) { ZLog.d(TAG, "next episode detail unavailable") }
+                    }
+                },
             )
             overlay?.seek = { target -> monitor.seekFromOverlay(target) }
             app.activePlayback?.let { old ->
@@ -584,7 +605,9 @@ class PlaybackActivity : ComponentActivity() {
             if (relayProblem != null) return@launch fail(relayProblem)
             if (item?.type != "Episode" || !completed.watched || !app.settings.offerNextEpisode.value) return@launch finish()
             if (overlayNext == null) withTimeoutOrNull(3_000L) { outcome.await() }
-            val upNext = overlayNext ?: runCatching { app.library.nextEpisode(ServerItem(server, item), carriedVersion) }
+            val warmedNext = nextPrefetch?.takeIf { it.server == server && it.ready.isCompleted && !it.ready.isCancelled }
+                ?.ready?.await()?.episode
+            val upNext = overlayNext ?: warmedNext ?: runCatching { app.library.nextEpisode(ServerItem(server, item), carriedVersion) }
                 .onFailure { ZLog.w(TAG, "next episode lookup failed", it) }
                 .getOrNull()
             if (upNext == null) return@launch finish()
@@ -629,7 +652,7 @@ class PlaybackActivity : ComponentActivity() {
      */
     private fun prefetchNext(item: BaseItemDto, playServer: String, version: app.zmby.emby.MediaSourceInfo?): NextEpisodePrefetch? {
         val app = zmby
-        if (item.type != "Episode" || !app.settings.offerNextEpisode.value) return null
+        if (item.type != "Episode" || item.groupedResource || !app.settings.offerNextEpisode.value || !app.settings.nextPrefetch.value) return null
         val endpoint = app.danmuEndpoint()
         val rows = app.settings.danmuRows.value
         return NextEpisodePrefetch(app.appScope, playServer, endpoint, rows,
@@ -712,9 +735,9 @@ class PlaybackActivity : ComponentActivity() {
         /** Long enough to read which version it switched to. */
         private const val SWITCH_NOTICE_MS = 1_800L
 
-        fun intent(context: Context, server: String, itemJson: String, startPositionMs: Long, mediaSourceId: String? = null, tracks: TrackChoice = TrackChoice(), alternatesToken: String? = null, bluRayMenu: Boolean = false): Intent =
+        fun intent(context: Context, server: String, itemJson: String, startPositionMs: Long, mediaSourceId: String? = null, tracks: TrackChoice = TrackChoice(), alternatesToken: String? = null, bluRayMenu: Boolean? = null): Intent =
             Intent(context, PlaybackActivity::class.java)
-                .putExtra(EXTRA_BLURAY_MENU, bluRayMenu)
+                .apply { if (bluRayMenu != null) putExtra(EXTRA_BLURAY_MENU, bluRayMenu) }
                 .putExtra(EXTRA_ALTERNATES, alternatesToken)
                 .putExtra(EXTRA_SERVER, server)
                 .putExtra(EXTRA_ITEM, itemJson)

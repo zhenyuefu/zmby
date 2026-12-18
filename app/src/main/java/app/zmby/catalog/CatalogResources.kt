@@ -3,6 +3,7 @@ package app.zmby.catalog
 import app.zmby.aggregate.*
 import app.zmby.data.ServerItem
 import app.zmby.emby.BaseItemDto
+import app.zmby.emby.discEntries
 import app.zmby.store.EpisodeMappingRule
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -21,6 +22,7 @@ data class EpisodeResources(
     /** Identified resources waiting for a season directory, rather than proven unmatched entries. */
     val awaitingCatalog: List<ServerItem> = emptyList(),
     val awaitingIdentity: List<ServerItem> = emptyList(),
+    val discs: List<ServerItem> = emptyList(),
 )
 object ResourceMapping {
     private val providers = listOf("tmdb", "imdb", "tvdb", "bangumi")
@@ -47,11 +49,19 @@ object ResourceMapping {
         val reasons = mutableMapOf<String, String>()
         val awaiting = mutableListOf<ServerItem>()
         val identifying = mutableListOf<ServerItem>()
+        val discs = mutableListOf<ServerItem>()
         val byId = catalog.groupBy { it.id }
         val byNumber = catalog.filter { it.number != null }.groupBy { it.season to it.number }
         val localRules = rules.filter { it.workKey == work.ref.key }.groupBy { it.serverId to it.seriesId }
         for (batch in batches) for (ref in batch.episodes) {
             val ep = ref.item
+            // A disc may have inherited the episode ID of a guessed first episode.
+            val entries = ep.discEntries()
+            if (entries.first().seriesDisc != null) {
+                if (batch.verified) discs += entries.map { ServerItem(ref.server, it) }
+                else { extra += ref; reasons[ref.key] = "剧集身份未确认" }
+                continue
+            }
             val applicable = localRules[ref.server to ep.seriesId].orEmpty().filter { it.applies(work.ref.key, ref) }
             val manual = applicable.singleOrNull { it.itemId != null }
             val seasonRules = applicable.filter { it.itemId == null }
@@ -135,7 +145,7 @@ object ResourceMapping {
             } else map.getOrPut(target.id) { mutableListOf() }.add(ref)
         }
         return EpisodeResources(map.mapValues { it.value.distinctBy { ref -> ref.key } }, extra.distinctBy { it.key }, reasons,
-            awaiting.distinctBy { it.key }, identifying.distinctBy { it.key })
+            awaiting.distinctBy { it.key }, identifying.distinctBy { it.key }, discs.distinctBy { it.key to it.item.seriesDisc })
     }
 }
 

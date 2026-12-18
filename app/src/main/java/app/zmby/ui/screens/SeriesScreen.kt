@@ -113,7 +113,7 @@ fun SeriesScreen(nav: Nav, server: String, seriesId: String, episodeId: String? 
             finishedSeason = data.getIntExtra(PlaybackActivity.RETURN_SEASON, -1)
         }
     }
-    fun playVersion(v: Version, startMs: Long, versions: VersionsState, menu: Boolean = false) =
+    fun playVersion(v: Version, startMs: Long, versions: VersionsState, menu: Boolean? = null) =
         play(context, v.ref, startMs, v.source.id, tracks(v), versions.alternatesTo(v), versions.copies, menu, player::launch)
     val scroll = rememberDetailListState()
     val heading = rememberDetailHeading(scroll, gap = 20f)
@@ -168,7 +168,7 @@ fun SeriesScreen(nav: Nav, server: String, seriesId: String, episodeId: String? 
     val recs = rememberRecommendations(recKey, recCopies, tmdbId, tick)
     val hasRecs by remember(recs) { androidx.compose.runtime.derivedStateOf { !recs.value.isNullOrEmpty() } }
     // An episode is on screen whenever the season lists any (the versions section then says what it found).
-    val hasVersions = !unsorted && (shape.episodeCount > 0 || directoryWork != null)
+    val hasVersions = !unsorted && (shape.discCount > 0 || shape.episodeCount > 0 || directoryWork != null)
     val hasTracks = !unsorted && hasPlayable
     accordion.arrange(listOfNotNull(
         SECTION_EPISODES,
@@ -279,13 +279,15 @@ private fun SeriesEpisodesBlock(
         val copy = finishedCopy ?: return@LaunchedEffect
         val mappedEpisode = data.allCatalog.firstOrNull { ep -> data.mapped.matched[ep.id].orEmpty().any { it.key == copy } }
         val season = mappedEpisode?.season ?: finishedSeason
-        val index = episodes.indexOfFirst { row -> row.resources.any { it.key == copy } || mappedEpisode != null && row.canonical?.id == mappedEpisode.id }
+        val index = episodes.indexOfFirst { row -> row.resources.any { it.key == copy } }
         if (index < 0 && season >= 0 && season != seasonNumber && (directoryWork == null || mappedEpisode != null)) {
             pipeline.chooseSeason(season)
             return@LaunchedEffect
         }
         if (index < 0) return@LaunchedEffect
-        val next = episodes.drop(index + 1).firstOrNull { it.item.indexNumber == null || it.item.indexNumber != episodes[index].item.indexNumber }
+        if (episodes[index].item.seriesDisc != null) { handled(); return@LaunchedEffect }
+        val last = episodes[index].item.let { it.rangeEnd ?: it.indexNumber }
+        val next = episodes.drop(index + 1).firstOrNull { row -> last == null || row.item.indexNumber?.let { it > last } != false }
         handled()
         if (next != null) {
             pipeline.pick(next.key)
@@ -388,7 +390,7 @@ internal class EpisodeSelection {
 private fun SeriesHeaderHost(
     vm: SeriesViewModel, selection: EpisodeSelection, ref: ServerItem, display: DetailDisplay, heading: DetailHeadingState,
     seriesCopies: List<ServerItem>, directoryWork: CatalogWork?,
-    playVersion: (Version, Long, VersionsState, Boolean) -> Unit, playButton: FocusRequester, initialFocusKey: String?,
+    playVersion: (Version, Long, VersionsState, Boolean?) -> Unit, playButton: FocusRequester, initialFocusKey: String?,
     onFocusChanged: (Boolean) -> Unit, onMarks: (ServerItem) -> Unit, danmu: DanmuPanelState?, fullTrailer: FullTrailerState, onQuickSelect: () -> Unit,
     onRetry: (VersionsState, List<String>) -> Unit, onDown: () -> Unit,
 ) {
@@ -407,9 +409,9 @@ private fun SeriesHeaderHost(
         else -> "暂无资源"
     }
     SeriesHeader(ref, display, heading, shown?.item, selected, seriesCopies,
-        watchedRef = shown?.canonical?.let { ep -> directoryWork?.let { ServerItem("catalog", it.item(ep).copy(userData = shown.item.userData)) } } ?: selected?.ref,
+        watchedRef = shown?.canonical?.takeIf { shown.item.rangeEnd == null }?.let { ep -> directoryWork?.let { ServerItem("catalog", it.item(ep).copy(userData = shown.item.userData)) } } ?: selected?.ref,
         episodeCopies = versions.instances + shown?.resources.orEmpty(),
-        onPlay = { _, v, start -> v?.let { playVersion(it, start, versions, false) } },
+        onPlay = { _, v, start -> v?.let { playVersion(it, start, versions, null) } },
         playButton = playButton,
         initialFocusKey = initialFocusKey, onFocusChanged = onFocusChanged,
         onMarks = { selected?.let { onMarks(it.ref) } },
@@ -421,17 +423,18 @@ private fun SeriesHeaderHost(
     // 「播放正片」 in the full-screen trailer plays what the main button would.
     val mainResume = selected?.item?.let { resumeMsOf(it) } ?: 0L
     androidx.compose.runtime.SideEffect {
-        fullTrailer.playMain = selected?.takeIf { shown?.item != null }?.let { v -> { playVersion(v, mainResume, versions, false) } }
+        fullTrailer.playMain = selected?.takeIf { shown?.item != null }?.let { v -> { playVersion(v, mainResume, versions, null) } }
     }
 }
 
 @Composable
 private fun SeriesVersionsHost(vm: SeriesViewModel, selection: EpisodeSelection, accordion: Accordion, tracks: (Version) -> TrackChoice,
-    playVersion: (Version, Long, VersionsState, Boolean) -> Unit) {
+    playVersion: (Version, Long, VersionsState, Boolean?) -> Unit) {
     TraceRecomposition("Series.versions")
     val view by vm.episodeView.collectAsStateWithLifecycle()
     val versions = view.versions
     val selected = selection.selected(view)
+    DetailPrefetch(selected, selected?.let { tracks(it) } ?: TrackChoice())
     CollapsibleSection(accordion, SECTION_VERSIONS, "版本", versionCount(versions, selected), summary = {
         selected?.let { VersionSummary(it, tracks(it)) }
             ?: SummaryText(if (versions.searching > 0) "正在查找资源…" else "这一集暂无可播放的版本")
@@ -484,7 +487,7 @@ internal fun seriesHeading(series: DetailDisplay, shape: SeriesShape, unsorted: 
     val logo = artwork?.logo ?: series.logo
     val hasLogo = logo != null || series.preferredLogo != null
     val title = if (!hasLogo) "${series.title} · $label" else series.title
-    val meta = listOfNotNull(label.takeIf { hasLogo }, year?.toString(), count?.let { "$it 集" }, genres.take(2).joinToString(" · ").ifEmpty { null },
+    val meta = listOfNotNull(label.takeIf { hasLogo }, year?.toString(), if (shape.discCount > 0) "${shape.discCount} 盘" else count?.let { "$it 集" }, genres.take(2).joinToString(" · ").ifEmpty { null },
         season.rating?.takeIf { it > 0 }?.let { "本季评分 %.1f".format(java.util.Locale.ROOT, it) }).joinToString(" · ")
     val overview = season.overview?.takeIf { it.isNotBlank() }
         ?: series.overview?.takeIf { it.isNotBlank() }?.let { "全剧简介 · $it" }
@@ -497,10 +500,11 @@ private fun SeriesCompactHeader(vm: SeriesViewModel, selection: EpisodeSelection
     TraceRecomposition("Series.compactHeader")
     val view by vm.episodeView.collectAsStateWithLifecycle()
     val shown = view.shown
-    val playItem = selection.selected(view)?.item
+    val selected = selection.selected(view)
+    val disc = multiEpisodeDisc(selected)
     val ratings by vm.ratings.collectAsStateWithLifecycle()
     CompactHeader(heading, season.display, season.meta,
-        if (shown != null && playItem != null) seriesPlayLabel(episodeCode(shown.item), resumeMsOf(playItem), remainingLabel(playItem)) else null, ratings, ratingsScope = "全剧".takeIf { season.hasSeason })
+        if (shown != null && selected != null) seriesActionLabel(shown.item, selected.item, disc, resumeMsOf(selected.item)) else null, ratings, ratingsScope = "全剧".takeIf { season.hasSeason })
 }
 
 /** 快速选集 with the episode the page is on; subscribes only while it is open. */
@@ -510,7 +514,7 @@ private fun QuickEpisodeHost(pipeline: SeriesPipeline, title: String, seasons: L
     val currentKey by pipeline.currentKey.collectAsStateWithLifecycle()
     val episodes = pipeline.state.collectAsStateWithLifecycle().value.episodes
     val shownKey = (episodes.firstOrNull { it.key == currentKey } ?: episodes.firstOrNull())?.key
-    QuickEpisodeDialog(title, seasons, season, episodes, shownKey, onSeason = onSeason, onSelect = onSelect, onDismiss = onDismiss)
+    QuickEpisodeDialog(title, seasons, season, episodes, shownKey, pipeline.shape.collectAsStateWithLifecycle().value.discCount, onSeason = onSeason, onSelect = onSelect, onDismiss = onDismiss)
 }
 
 /** The episode row and the focused episode's text: the part of the page that follows the remote along the row. */
@@ -530,15 +534,25 @@ private fun EpisodeRowSection(
     LazyRow(modifier = Modifier.horizontalRow(enter = currentCard.takeIf { shownKey != null }), state = rowState,
         contentPadding = PaddingValues(start = 80.dp, end = 120.dp, bottom = 30.dp), horizontalArrangement = Arrangement.spacedBy(30.dp)) {
         items(episodes, key = { it.key }, contentType = { "episode" }) { row ->
+            val disc = row.item.seriesDisc
             val status = episodeStatus(row.resources, row.canonical?.date, today, searching = searching, failed = failed)
             // Lambdas that capture only stable values, so cards whose own data did not change skip.
             MediaCard16x9(row.image, onClick = { playRow(row) }, width = 340.dp,
+                topStart = if (disc != null) "原盘" else row.item.rangeEnd?.takeIf { row.item.userData?.played != true && row.item.mediaSources.any(::isDiscImage) }
+                    ?.let { "原盘 · ${it.toLong() - requireNotNull(row.item.indexNumber) + 1} 集" },
                 topEnd = status.label,
-                watched = row.item.userData?.played == true, progress = progressFraction(row.item), onFocus = { focusedKey.value = row.key },
+                watched = disc == null && row.item.userData?.played == true, progress = if (disc == null) progressFraction(row.item) else 0f, onFocus = { focusedKey.value = row.key },
                 focusKey = "episode:${row.key}",
                 dim = if (status.dim) 0.4f else 1f,
                 modifier = if (row.key == shownKey) Modifier.focusRequester(currentCard).focusRequester(entry) else Modifier) {
-                val number = "第 ${row.item.indexNumber ?: "?"} 集"
+                if (disc != null) {
+                    Column {
+                        Text(disc.label, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                        Text("整盘收录 · 按 OK 进入蓝光导航", fontSize = 18.sp, color = Z.textSecondary)
+                    }
+                    return@MediaCard16x9
+                }
+                val number = "第 ${row.item.episodeNumbers ?: "?"} 集"
                 val name = episodeName(row.item)
                 // Without a name of its own the number takes the title line; the line above stays for alignment.
                 Column { Text(if (name != null) number else "", fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = Z.textSecondary); Text(name ?: number, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis) }
@@ -554,8 +568,11 @@ private fun EpisodeText(episodes: List<EpisodeRow>, focusedKey: State<String?>, 
     TraceRecomposition("Series.episodeText")
     val row = (focusedKey.value ?: shownKey)?.let { key -> episodes.firstOrNull { it.key == key } } ?: return
     Column(Modifier.padding(start = 80.dp, end = 80.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(listOfNotNull("第 ${row.item.indexNumber ?: "?"} 集", episodeName(row.item)).joinToString(" · "), fontSize = 32.sp, fontWeight = FontWeight.ExtraBold)
-        row.item.overview?.takeIf { it.isNotBlank() }?.let { Text(it, fontSize = 21.sp, lineHeight = 32.sp, color = Z.textSecondary, maxLines = 3, modifier = Modifier.width(1100.dp)) }
+        val disc = row.item.seriesDisc
+        val hint = if (disc != null || row.item.rangeEnd != null && row.item.mediaSources.any { discFormat(it).supportsBluRayMenu() })
+            "盘内选集，不自动记录进度" else episodeName(row.item)
+        Text(listOfNotNull(disc?.label ?: "第 ${row.item.episodeNumbers ?: "?"} 集", hint).joinToString(" · "), fontSize = 32.sp, fontWeight = FontWeight.ExtraBold)
+        row.item.overview?.takeIf { disc == null && it.isNotBlank() }?.let { Text(it, fontSize = 21.sp, lineHeight = 32.sp, color = Z.textSecondary, maxLines = 3, modifier = Modifier.width(1100.dp)) }
     }
 }
 
@@ -654,7 +671,8 @@ private fun MappingChip(rules: Int, onClick: () -> Unit) {
 
 /** 「第 1 季 第 1 集」 from the server's numbers, or null when it has none. */
 internal fun unsortedCode(item: BaseItemDto): String? {
-    val e = item.indexNumber ?: return null
+    item.seriesDisc?.let { return "第 ${it.season} 季 ${it.label}" }
+    val e = item.episodeNumbers ?: return null
     return item.parentIndexNumber?.let { "第 $it 季 第 $e 集" } ?: "第 $e 集"
 }
 
@@ -698,23 +716,24 @@ private fun SeriesHeader(
         if (!display.overview.isNullOrBlank()) Text(display.overview, fontSize = 23.sp, lineHeight = 37.sp, color = Z.textSecondary, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(860.dp))
         Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.CenterVertically) {
             val playItem = selected?.item
-            val resumeMs = playItem?.let { resumeMsOf(it) } ?: 0L
-            val label = if(current != null && playItem != null) seriesPlayLabel(episodeCode(current),resumeMs,remainingLabel(playItem)) else availability ?: "暂无资源"
+            val disc = multiEpisodeDisc(selected)
+            val resumeMs = playItem?.takeIf { disc == null }?.let { resumeMsOf(it) } ?: 0L
+            val label = if (current != null && playItem != null) seriesActionLabel(current, playItem, disc, resumeMs) else availability ?: "暂无资源"
             GlassButton(label, { if(current != null && selected != null) onPlay(current,selected,resumeMs) else onRetry() },
-                Modifier.focusRequester(playButton), glyph = Glyph.Play, label = "seriesPlay:$initialFocusKey")
+                Modifier.focusRequester(playButton), glyph = if (disc.supportsBluRayMenu()) Glyph.Disc else Glyph.Play, label = "seriesPlay:$initialFocusKey")
             if(current != null && selected != null && resumeMs > 0) GlassButton("从头播放", { onPlay(current,selected,0) })
             // Then the icon buttons in their fixed order (ui-spec §2.15); unavailable ones stay in place, dimmed.
             ActionDivider()
             // 预告片 first, only once found (ui-spec §2.23).
             if (fullTrailer != null) TrailerAction(trailer, fullTrailer)
             QuickPickAction(onQuickSelect)
-            WatchedAction(watchedRef, episodeCopies)
+            if (current?.seriesDisc == null) WatchedAction(watchedRef, episodeCopies)
             FavoriteAction(ref, (listOf(ref) + seriesCopies).distinctBy { it.key })
             WatchlistAction(ref, seriesCopies)
             // 本地手动标记 of the episode the main button plays (or its whole season).
-            MarksAction(ref = selected?.ref) { current?.let(onMarks) }
+            if (current?.seriesDisc == null) MarksAction(ref = selected?.ref) { current?.let(onMarks) }
             // 弹幕 (ui-spec §2.19): last, after 片头片尾; for the episode the main button plays.
-            danmu?.let { DanmuAction(selected?.ref, it) }
+            if (current?.seriesDisc == null) danmu?.let { DanmuAction(selected?.ref, it) }
         }
     }
 }
@@ -736,3 +755,18 @@ internal fun seriesPlayLabel(code: String?, resumeMs: Long, remaining: String?):
     } else {
         listOfNotNull("播放", code).joinToString(" ")
     }
+
+@Composable
+private fun multiEpisodeDisc(version: Version?): DiscFormat? {
+    if (version == null || !version.item.groupedResource) return null
+    discFormat(version.source)?.let { return it }
+    val known by LocalContext.current.zmby.preparer.discFormats.collectAsStateWithLifecycle()
+    return known[version.key] ?: DiscFormat.BluRay.takeIf { version.item.seriesDisc != null }
+}
+
+internal fun seriesActionLabel(current: BaseItemDto, item: BaseItemDto, disc: DiscFormat?, resumeMs: Long): String {
+    val code = episodeCode(current)
+    if (disc == null) return seriesPlayLabel(code, resumeMs, remainingLabel(item))
+    val action = if (disc.supportsBluRayMenu()) "蓝光导航" else "播放"
+    return listOfNotNull(action, code).joinToString(" ")
+}

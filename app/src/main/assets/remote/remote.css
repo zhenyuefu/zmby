@@ -1,0 +1,76 @@
+* { box-sizing:border-box; -webkit-tap-highlight-color:transparent }
+:root { color-scheme:dark; background:#0a0b0d; color:white; font:16px/1.45 system-ui,sans-serif }
+body { margin:auto; max-width:430px; overflow-wrap:anywhere }
+main { display:flex; flex-direction:column; gap:14px; padding: max(16px,env(safe-area-inset-top)) 16px 0; min-height:100vh; min-height:100dvh }
+button,input { color:inherit; font:inherit; font-weight:600; border:0; min-width:0; border-radius:20px; padding:12px 15px; min-height:48px }
+button { touch-action:manipulation; cursor:pointer; background:linear-gradient(#ffffff22,#ffffff0c); box-shadow:inset 0 1px #ffffff30,inset 0 0 0 1px #ffffff12 }
+button:disabled { opacity:.42; cursor:default }
+button:active:enabled { transform:scale(.97); filter:brightness(1.3) }
+input { flex:1; background:#0007; box-shadow:inset 0 0 0 1px #ffffff30; font-weight:400 }
+h1,h2,p { margin:0 }
+h1 { font-size:22px; flex:1 }
+h2 { font-size:18px; margin-top:6px }
+p,small { font-size:14px; color:#ffffffad; font-weight:450 }
+small { display:block; margin-top:3px }
+header,.row,.tile,form,.steps { display:flex; align-items:center; gap:10px }
+header { justify-content:space-between; min-height:52px }
+header .device { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; max-width:44%; font-size:13px; padding:8px 14px; border-radius:30px }
+.device::before { content:""; display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:7px; background:#4ade80 }
+.brand { font-size:27px; letter-spacing:-1px; font-weight:900 }
+.back { padding:0; width:46px; font-size:26px; border-radius:50% }
+.tile { width:100%; text-align:left; min-height:65px; justify-content:space-between }
+.tile>span:first-child { flex:1; min-width:0 }
+.tile>span+span { font-size:14px; max-width:45%; text-align:right; color:#ffffffbf }
+.group { display:grid; gap:8px }
+.selected { background:#ffffff25; box-shadow:inset 0 0 0 1.5px #ffffffa6 }
+.primary,.tabs .selected,.grid .selected,.ok { background:linear-gradient(white,#e4e5e9); color:#0a0b0d; font-weight:750 }
+.primary { border-radius:40px; font-size:17px; min-height:54px; width:100% }
+main.editor { height:100vh; height:100dvh; gap:8px; overflow:hidden }
+.editor>header,.editor>footer { flex:none }
+.content { flex:1; overflow:auto; min-height:0; display:flex; flex-direction:column; gap:13px; padding:2px 1px 12px }
+.content>* { flex:none }
+select { width:100%; min-height:48px; color:white; background:#1b1d22; font:inherit; border-radius:16px; padding:8px }
+[data-action=play] { display:flex; align-items:center; justify-content:center; white-space:nowrap; gap:4px }
+[data-action=play] span { overflow:hidden; text-overflow:ellipsis }
+footer { margin-top:auto; background:linear-gradient(transparent,#0a0b0dfa 16px); padding:6px 0 max(16px,env(safe-area-inset-bottom)); z-index:2; display:grid; gap:8px }
+footer p { text-align:center; font-size:13px }
+.tabs { display:flex; flex-wrap:wrap; gap:5px; border-radius:24px; padding:4px; background:#0007 }
+.tabs button { flex:auto; border-radius:25px; font-size:14px; padding:8px; min-height:44px }
+.tabs button:not(.selected) { background:none; box-shadow:none }
+.grid { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:9px }
+.grid.discs { grid-template-columns:repeat(2,minmax(0,1fr)) }
+.grid button { padding:8px; border-radius:15px }
+.card,.hero,.empty { padding:18px; border-radius:24px; background:#ffffff10; box-shadow:inset 0 1px #ffffff18 }
+.hero { min-height:110px; background:radial-gradient(ellipse at top right,#384151,transparent 80%),#151820; display:flex; align-items:end; justify-content:space-between; gap:10px; font-size:22px }
+.hero button { flex:none; font-size:14px }
+.empty { text-align:center; margin:auto 0; display:grid; gap:18px }
+.steps { justify-content:space-between; margin-top:12px }
+.steps strong { font-variant-numeric:tabular-nums; font-size:21px }
+progress { accent-color:white; width:100%; height:7px; display:block; margin:9px auto }
+.remote { justify-content:space-between; gap:10px; padding-bottom:max(18px,env(safe-area-inset-bottom)); background:radial-gradient(circle at 50% 55%,#191b22,transparent 55%) }
+.transfer { display:grid; gap:14px; grid-template-columns:minmax(0,1fr) }
+.transfer textarea { width:100%; background:#0006; color:#fff; padding:12px; border:1px solid #ffffff22; border-radius:14px; font:14px/1.5 monospace; resize:none; overflow-wrap:anywhere }
+.transfer .row button { flex:1; font-size:15px; min-height:48px; padding:10px; border-radius:24px }
+.transfer small { color:#fbbf24 }
+.idle { text-align:center; font-weight:650; padding:10px }
+.remote .row { justify-content:center }
+.remote .row button { flex:1; min-height:62px }
+.remote .row b { display:block; font-size:21px; line-height:1.15 }
+.remote p { text-align:center; font-size:13px }
+.pad { width: min(76vw,36vh,296px); aspect-ratio:1; margin:8px auto; display:grid; grid-template-columns:repeat(3,1fr); grid-template-rows:repeat(3,1fr); border-radius:50%; padding:4%; background:radial-gradient(circle at 50% 24%,#30323a,#16171d 70%,#0b0c0f); box-shadow:inset 0 1px #ffffff38,inset 0 0 0 10px #0004,0 18px 44px #0008; position:relative }
+.pad::before { position:absolute; content:""; inset:5%; border-radius:50%; box-shadow:inset 0 1px #ffffff50,inset 0 0 0 1px #ffffff14; pointer-events:none }
+.pad button { border-radius:50%; padding:0; min-height:44px }
+.pad button:not(.ok) { background:none; box-shadow:none; font-size:28px }
+.pad .ok { box-shadow:0 6px 22px #0009; font-size:18px }
+.now { text-align:left; width:100%; display:block }
+.now small { display:flex; justify-content:space-between }
+#notice:not(:empty) { position:fixed; top:12%; left:50%; transform:translateX(-50%); width:max-content; max-width:85%; padding:14px 20px; background:#333640; border-radius:22px; box-shadow:0 12px 32px #0008; z-index:4; pointer-events:none }
+@media(max-height:740px),(max-width:350px) {
+  main { padding:10px 12px 0; gap:10px }
+  .remote { gap:6px; padding-bottom:12px }
+  .remote .row button { min-height:50px; padding:7px }
+  .tile,.now,.card { padding:11px; min-height:52px }
+  .steps button { padding:8px }
+  .steps strong { font-size:18px }
+  .pad { width:min(70vw,32vh); margin:2px auto }
+}

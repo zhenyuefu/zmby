@@ -818,6 +818,12 @@ class Emby(BaseHTTPRequestHandler):
         # Fake Zidoo control API (served on the same port for convenience when --zidoo-port equals it).
         if path == "/ZidooVideoPlay/getPlayStatus":
             return self.send_json(zidoo_status())
+        if path == "/ZidooVideoPlay/changeStatus":
+            if not ZIDOO["open"] or q.get("status") not in ("0", "1"):
+                return self.send_json({"status": 400})
+            ZIDOO.update(position=zidoo_status()["video"]["currentPosition"],
+                         playing=q["status"] == "1", since=time.time())
+            return self.send_json({"status": 200})
         if path == "/ZidooVideoPlay/seekTo":
             ZIDOO.update(position=int(q.get("positon", 0)), since=time.time())
             return self.send_json({"status": 200})
@@ -1259,9 +1265,11 @@ class Emby(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def stream_file(self, file_path, honour_range=True, log=True, kbps=0):
-        size = os.path.getsize(file_path)
+        info = os.stat(file_path)
+        size = info.st_size
+        etag = f'"{info.st_ino:x}-{info.st_mtime_ns:x}-{size:x}"'
         start, end = 0, size - 1
-        rng = self.headers.get("Range") if honour_range else None
+        rng = self.headers.get("Range") if honour_range and self.headers.get("If-Range", etag) == etag else None
         if log:
             print(f"  STREAM {self.path.split('?')[0]} range={self.headers.get('Range')}{'' if honour_range else ' (ignored)'} ua={self.headers.get('User-Agent')}", flush=True)
         if rng and rng.startswith("bytes="):
@@ -1278,6 +1286,7 @@ class Emby(BaseHTTPRequestHandler):
             self.send_response(200)
         self.send_header("Content-Type", "video/x-matroska")
         self.send_header("Accept-Ranges", "bytes")
+        self.send_header("ETag", etag)
         self.send_header("Content-Length", str(end - start + 1))
         self.end_headers()
         if self.command == "HEAD":
@@ -1341,9 +1350,37 @@ class Signed(Emby):
         return None
 
 
+def add_tv_discs():
+    """Two four-episode images plus a standalone copy of E01. No disc bytes are bundled."""
+    add(item("coast", "北岸潮汐", "Series", 2024, ChildCount=1, _lib="lib-tv"))
+    add(item("coast-s1", "第 1 季", "Season", 2024, SeriesId="coast", IndexNumber=1, ChildCount=8))
+    for first, end in [(1, 4), (1, None), (5, 8)]:
+        code = f"S01E{first:02d}" + (f"-E{end:02d}" if end else "")
+        iid = f"coast-{code}"
+        ext = "iso" if end else "mkv"
+        path = f"/tv/北岸潮汐 (2024)/Season 1/北岸潮汐 {code}.{ext}"
+        add(item(iid, "整盘收录" if end else "潮声", "Episode", 2024, 180 if end else 45,
+                 SeriesId="coast", SeriesName="北岸潮汐", SeasonId="coast-s1", ParentIndexNumber=1,
+                 IndexNumber=first, IndexNumberEnd=end, Path=path,
+                 MediaSources=[source(iid + "-v", path, 80 if end else 4, 40_000_000, [], container=ext)]))
+    add(item("light", "灯塔来信", "Series", 2024, ChildCount=2, _lib="lib-tv"))
+    for season in (1, 2):
+        sid = f"light-s{season}"
+        add(item(sid, f"第 {season} 季", "Season", 2024, SeriesId="light", IndexNumber=season, ChildCount=2))
+        for disc in (1, 2):
+            iid = f"{sid}-d{disc}"
+            name = f"s{season} disk{disc}"
+            path = f"/tv/灯塔来信 (2024)/Season {season}/{name}.iso"
+            add(item(iid, name, "Episode", 2024, 180, SeriesId="light", SeriesName="灯塔来信",
+                     SeasonId=sid, ParentIndexNumber=season, Path=path,
+                     MediaSources=[source(iid + "-v", path, 80, 40_000_000, [], container="iso")]))
+    stamp_dates(ITEMS)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8096)
+    ap.add_argument("--tv-discs", action="store_true", help="add mock TV series with episode ranges and numbered discs")
     ap.add_argument("--zidoo-port", type=int, default=9529)
     ap.add_argument("--video", help="file served for every /Videos/{id}/stream request")
     ap.add_argument("--trailer-hls", help="directory with index.m3u8 and segments: the mock Rotten Tomatoes trailer of 银翼杀手 2049")
@@ -1369,6 +1406,8 @@ def main():
     ap.add_argument("--multi", action="store_true",
                     help="also run five more servers that disagree with this one, on --port+2 … --port+6 (see MULTI below)")
     a = ap.parse_args()
+    if a.tv_discs:
+        add_tv_discs()
     if a.many_tracks:
         DUNE_STREAMS.extend(audio(100 + i, ("eng", "chi", "jpn", "fra")[i % 4], "aac", ch=2, title=f"测试音轨 {i + 6}") for i in range(20))
         DUNE_STREAMS.extend(sub(200 + i, ("chi", "eng", "jpn", "fra")[i % 4], "subrip", f"测试字幕 {i + 9}") for i in range(52))

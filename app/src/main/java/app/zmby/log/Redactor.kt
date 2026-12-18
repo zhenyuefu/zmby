@@ -43,7 +43,7 @@ class Redactor {
         )
 
         private val QUERY = Regex(
-            "(?i)(?<=[?&;\\s]|^)(${SENSITIVE_PARAMS.joinToString("|") { Regex.escape(it) }})=([^&#\\s\"'<>]+)",
+            "(?i)(?<=[?#&;\\s]|^)(${SENSITIVE_PARAMS.joinToString("|") { Regex.escape(it) }})=([^&#\\s\"'<>]+)",
         )
 
         /** `Token="…"` inside X-Emby-Authorization, and the same shape for passwords. */
@@ -60,7 +60,7 @@ class Redactor {
         /** A bearer token anywhere in a line (the segment databases' API keys, e.g. PublicMetaDB). */
         private val BEARER = Regex("(?i)\\bBearer\\s+(?!\\*\\*\\*)[A-Za-z0-9._~+/=-]{8,}")
 
-        private val JSON_FIELD = Regex("(?i)\"(AccessToken|Pw|Password|backupPassword|confirm|Token|tmdb_read_token|publicmetadb_key|proxy_password|api_key|X-Emby-Token)\"\\s*:\\s*\"[^\"]*\"")
+        private val JSON_FIELD = Regex("(?i)\"(AccessToken|Pw|Password|backupPassword|confirm|Token|browserToken|tmdb_read_token|publicmetadb_key|proxy_password|api_key|X-Emby-Token)\"\\s*:\\s*\"[^\"]*\"")
 
         /**
          * A signed link reduced to what is safe and useful to log: scheme, host, path and the

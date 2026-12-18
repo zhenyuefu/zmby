@@ -14,6 +14,13 @@ import java.util.concurrent.TimeUnit
 class RedactorTest {
     private val r = Redactor()
 
+    @Test fun masksRemoteCredentials() {
+        assertMasked("http://127.0.0.1:9000/#token=temporary-pass", "temporary-pass")
+        assertMasked("http://127.0.0.1:9000/#token=browser-pass&browser=1", "browser-pass")
+        assertMasked("""{"token":"session-pass","browserToken":"browser-pass"}""", "session-pass", "browser-pass")
+        assertMasked("Authorization: Bearer another-pass", "another-pass")
+    }
+
     private fun assertMasked(input: String, vararg secrets: String) {
         val out = r.redact(input)
         for (s in secrets) assertFalse("$s leaked in: $out", s in out)

@@ -51,6 +51,8 @@ data class ItemsResult(
     @SerialName("TotalRecordCount") val totalRecordCount: Int = 0,
 )
 
+fun episodeNumbers(first: Int, end: Int?): String = end?.let { "$first–$it" } ?: first.toString()
+
 @Serializable
 data class BaseItemDto(
     @SerialName("Id") val id: String,
@@ -101,18 +103,39 @@ data class BaseItemDto(
     @SerialName("OriginalLanguage") val originalLanguage: String? = null,
     /** Trailers stored with the item on the server (Emby, Jellyfin); null when the answer does not say. */
     @SerialName("LocalTrailerCount") val localTrailerCount: Int? = null,
+    @SerialName("IndexNumberEnd") val indexNumberEnd: Int? = null,
 ) {
+    /** Emby numbers one resource for the entire same-season range. Never infer time offsets. */
+    val rangeEnd: Int? get() = indexNumberEnd?.takeIf { type == "Episode" && indexNumber != null && indexNumber >= 0 && it > indexNumber }
+    val seriesDisc: SeriesDisc? by lazy(LazyThreadSafetyMode.PUBLICATION) { detectSeriesDisc(this) }
+    val groupedResource: Boolean get() = rangeEnd != null || seriesDisc != null
+    val episodeNumbers: String? get() = indexNumber?.let { episodeNumbers(it, rangeEnd) }
+
+    /** A detail response can omit the episode coordinates provided by the season listing. */
+    fun withEpisodeNumbersFrom(listing: BaseItemDto): BaseItemDto {
+        if (id == listing.id && type == listing.type && listing.seriesDisc != null) {
+            return copy(parentIndexNumber = listing.seriesDisc?.season, indexNumber = null, seriesId = listing.seriesId,
+                name = listing.name, path = listing.path, mediaSources = listing.mediaSources.ifEmpty { mediaSources })
+        }
+        if (type != "Episode" || id != listing.id ||
+            (indexNumber != null && indexNumber != listing.indexNumber) ||
+            (parentIndexNumber != null && listing.parentIndexNumber != null && parentIndexNumber != listing.parentIndexNumber)) return this
+        return copy(parentIndexNumber = parentIndexNumber ?: listing.parentIndexNumber,
+            indexNumber = indexNumber ?: listing.indexNumber, indexNumberEnd = indexNumberEnd ?: listing.rangeEnd)
+    }
+
     val isPlayable: Boolean get() = type in PLAYABLE_TYPES
 
     /** "Series S01E02 - Name" for episodes, otherwise the item name. */
     val displayTitle: String
         get() {
             val series = visibleText(seriesName)
+            seriesDisc?.let { return listOfNotNull(series, it.code).joinToString(" ") }
             if (type != "Episode" || series == null) return titleOf(this)
             val name = visibleText(name) ?: visibleText(originalTitle) ?: fileTitle(path)
             val s = parentIndexNumber
             val e = indexNumber
-            val code = if (s != null && e != null) " S%02dE%02d".format(s, e) else ""
+            val code = if (s != null && e != null) " S%02dE%02d".format(s, e) + (rangeEnd?.let { "-E%02d".format(it) } ?: "") else ""
             return if (name == null) "$series$code" else "$series$code - $name"
         }
 

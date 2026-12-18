@@ -9,9 +9,23 @@ import okhttp3.OkHttpClient
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 
+internal class InitialRedirect(val url: String, val expiresAt: Long)
+
 /** What one `Range: bytes=0-0` request to a stream URL answered (redirects not followed). */
-data class ProbeResult(val status: Int, val location: String?, val maxAgeSeconds: Long?) {
-    val isRedirect: Boolean get() = status in 300..399 && location != null
+data class ProbeResult(
+    val status: Int, val location: String?, val maxAgeSeconds: Long?,
+    val reusable: Boolean = true, val elapsedMs: Long = 0,
+) {
+    internal fun initial(now: Long): InitialRedirect? {
+        if (!isRedirect || !reusable) return null
+        val url = location?.toHttpUrlOrNull() ?: return null
+        if (url.username.isNotEmpty() || url.password.isNotEmpty()) return null
+        val age = maxAgeSeconds ?: 60
+        if (age < 5) return null
+        return InitialRedirect(url.toString(), now + (age - 30).coerceIn(1, 3600) * 1000)
+    }
+
+    val isRedirect: Boolean get() = status in listOf(301, 302, 303, 307, 308) && location != null
     val honorsRange: Boolean get() = status == 206
 }
 
@@ -22,8 +36,9 @@ internal data class DiscInspection(val format: DiscFormat?, val recognized: Bool
 data class StreamCheck(
     /** "" or "/emby": the path prefix under which Range requests work. */
     val rangePrefix: String,
-    /** Set when the stream URL answers with a redirect (302 cloud-drive servers). */
+    /** Set when the stream URL answers with a redirect (the final video origin is still unknown). */
     val redirect: ProbeResult?,
+    val rangeLatencyMs: Long? = null,
 )
 
 /**
@@ -155,12 +170,14 @@ class StreamProbe(http: OkHttpClient, private val userAgent: String) {
         }
     }
 
-    suspend fun probe(url: String, userAgent: String = this.userAgent): ProbeResult? = withContext(Dispatchers.IO) {
+    suspend fun probe(url: String, userAgent: String = this.userAgent, observe: (okhttp3.Response) -> Unit = {}): ProbeResult? = withContext(Dispatchers.IO) {
         val started = System.nanoTime()
         runCatching {
             val request = Request.Builder().url(url).header("Range", "bytes=0-0").header("User-Agent", userAgent).get().build()
             http.newCall(request).execute().use { r ->
-                ProbeResult(r.code, r.header("Location")?.let { r.request.url.resolve(it)?.toString() ?: it }, maxAge(r.header("Cache-Control")))
+                observe(r)
+                ProbeResult(r.code, r.header("Location")?.let { r.request.url.resolve(it)?.toString() ?: it }, maxAge(r.header("Cache-Control")),
+                    !r.cacheControl.noStore && !r.cacheControl.noCache, (System.nanoTime() - started) / 1_000_000)
             }
         }.onSuccess {
             ZLog.d(TAG, "probe status=${it.status} redirect=${it.isRedirect} max-age=${it.maxAgeSeconds} ${(System.nanoTime() - started) / 1_000_000}ms")
@@ -169,21 +186,23 @@ class StreamProbe(http: OkHttpClient, private val userAgent: String) {
         }.getOrNull()
     }
 
-    /** Null when the server could not be reached; the caller then plays the URL unchanged. */
-    suspend fun check(url: String, userAgent: String = this.userAgent, morePlay: Boolean = false): StreamCheck? {
+    /** A failed probe must not mark this line as a working Range source for a week. */
+    suspend fun check(url: String, userAgent: String = this.userAgent, morePlay: Boolean = false, observe: (okhttp3.Response) -> Unit = {}): StreamCheck? {
         val current = StreamUrls.prefixOf(url)
-        val first = probe(url, userAgent) ?: return null
+        val first = probe(url, userAgent, observe) ?: return null
+        if (first.status == 429) throw app.zmby.emby.EmbyException("视频取流限频，请稍后重试", 429)
         if (morePlay && first.status == 412) throw app.zmby.emby.EmbyException(MorePlayStream.REFUSED, 412)
-        if (first.isRedirect || first.honorsRange) return StreamCheck(current, first.takeIf { it.isRedirect })
+        if (first.isRedirect || first.honorsRange) return StreamCheck(current, first.takeIf { it.isRedirect }, first.elapsedMs.takeIf { first.honorsRange })
         // 200 (Range ignored) or an error under this prefix: try the other one.
         val other = StreamUrls.otherPrefix(current)
-        val second = probe(StreamUrls.withPrefix(url, other), userAgent)
+        val second = probe(StreamUrls.withPrefix(url, other), userAgent, observe)
+        if (second?.status == 429) throw app.zmby.emby.EmbyException("视频取流限频，请稍后重试", 429)
         if (morePlay && second?.status == 412) throw app.zmby.emby.EmbyException(MorePlayStream.REFUSED, 412)
         return when {
-            second != null && (second.honorsRange || second.isRedirect) -> StreamCheck(other, second.takeIf { it.isRedirect })
+            second != null && (second.honorsRange || second.isRedirect) -> StreamCheck(other, second.takeIf { it.isRedirect }, second.elapsedMs.takeIf { second.honorsRange })
             first.status in 200..299 -> StreamCheck(current, null)
             second != null && second.status in 200..299 -> StreamCheck(other, null)
-            else -> StreamCheck(current, null)
+            else -> null
         }
     }
 

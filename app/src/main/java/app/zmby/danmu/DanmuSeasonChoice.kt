@@ -26,7 +26,7 @@ internal data class DanmuSeasonChoice(val anchor: DanmuSelection, val episode: I
 
     companion object {
         private val SOURCE_TAG = Regex("^\\s*【([^】]+)】")
-        private fun sourceTag(target: DanmuTarget) = SOURCE_TAG.find(target.episodeTitle)?.groupValues?.get(1)
+        internal fun sourceTag(target: DanmuTarget) = SOURCE_TAG.find(target.episodeTitle)?.groupValues?.get(1)
         fun of(query: DanmuQuery, selection: DanmuSelection): DanmuSeasonChoice? {
             if (query.movie || query.workId.isNullOrBlank() || query.season == null) return null
             val episode = query.episode?.takeIf { it > 0 } ?: return null

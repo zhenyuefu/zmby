@@ -1,6 +1,5 @@
 package app.zmby.playback
 
-import app.zmby.data.Override as RelayOverride
 import app.zmby.data.MemoryCapsStore
 import app.zmby.data.isMorePlay
 import app.zmby.data.recordProduct
@@ -79,7 +78,8 @@ class MorePlayCompatibilityTest {
                 val source = MediaSourceInfo(id = "v", path = gateway)
                 preparer.inspectSelectedDisc(session, "film", source)
                 val result = preparer.prepare(session, BaseItemDto(id = "film", mediaSources = listOf(source)), 0, "v", bluRayMenu = true)
-                assertEquals(if (confirmed) 4 else 3, received.size)
+                // Auto skips the ordinary detail preview. MorePlay still needs the pointer/window inspection.
+                assertEquals(if (confirmed) 4 else 2, received.size)
                 assertEquals(if (confirmed) DiscFormat.Iso else null, result.disc)
                 assertEquals(confirmed, result.relaysRequiredHeaders)
                 if (confirmed) {
@@ -104,19 +104,18 @@ class MorePlayCompatibilityTest {
             val session = session(server)
             val relay = StreamRelay(http, "test")
             try {
-                for ((confirmed, setting) in listOf(true to RelayOverride.Auto, true to RelayOverride.Off,
-                    false to RelayOverride.Auto)) {
+                for (confirmed in listOf(true, false)) {
                     caps.recordProduct(session.id, session.baseUrl, if (confirmed) brand else brand.copy(productName = "Emby"))
-                    caps.update(session.id) { it.copy(relay = setting, rangePrefix = "", streamCheckedAt = System.currentTimeMillis()) }
+                    caps.update(session.id) { it.copy(rangePrefix = "", streamCheckedAt = System.currentTimeMillis()) }
                     server.enqueue(MockResponse().setBody("""{"MediaSources":[{"Id":"v","Path":"$path","DirectStreamUrl":"$path","AddApiKeyToDirectStreamUrl":false}]}"""))
                     val prepared = PlaybackPreparer(client, StreamProbe(http, "test"), caps, relay)
                         .prepare(session, BaseItemDto(id = "film"), 0, "v")
-                    val expected = confirmed && setting == RelayOverride.Auto
+                    val expected = confirmed
                     assertEquals(expected, prepared.launch.uri.endsWith("/disc.iso"))
                     assertEquals("POST", server.takeRequest().method)
                     prepared.releaseRelay()
                 }
-                assertEquals(3, server.requestCount)
+                assertEquals(2, server.requestCount)
             } finally { relay.stop() }
         }
     }

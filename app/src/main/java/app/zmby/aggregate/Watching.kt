@@ -8,8 +8,9 @@ import kotlinx.serialization.Serializable
 
 /** A season and episode number, after the local season mapping. */
 @Serializable
-data class Slot(val season: Int, val episode: Int) : Comparable<Slot> {
-    override fun compareTo(other: Slot): Int = compareValuesBy(this, other, Slot::season, Slot::episode)
+data class Slot(val season: Int, val episode: Int, val end: Int? = null) : Comparable<Slot> {
+    val numbers: String get() = app.zmby.emby.episodeNumbers(episode, end)
+    override fun compareTo(other: Slot): Int = compareValuesBy(this, other, Slot::season, Slot::episode, Slot::end)
 }
 
 /**
@@ -141,15 +142,15 @@ object WatchingMerge {
             val seriesId = item.seriesId ?: return null
             val work = seriesIds(source, seriesId)["tmdb"]?.let { "tmdb:tv:$it" }
             val ref = ServerItem(source.server, item)
-            val rule = rules.firstOrNull { work != null && it.applies(work, ref) } ?: return Slot(s, e)
+            val rule = rules.firstOrNull { work != null && it.applies(work, ref) } ?: return Slot(s, e, item.rangeEnd)
             // A file-specific mapping has no local slot here. Keep the file as an exact playback target.
             if (rule.itemId != null) return null
-            return Slot(rule.targetSeason, e + rule.offset)
+            return Slot(rule.targetSeason, e + rule.offset, item.rangeEnd?.plus(rule.offset))
         }
 
         fun add(source: WatchSource, item: BaseItemDto, kind: Kind, fromDirectory: Boolean = false) {
             val type = item.type
-            if (type == "Series" || type == "Season" || item.isFolder) return
+            if (type == "Series" || type == "Season" || item.isFolder || item.seriesDisc != null) return
             val seriesId = item.seriesId?.takeIf { type == "Episode" }
             val slot = if (seriesId != null) slotOf(source, item) else null
             val node = if (seriesId != null) Node(source.server, seriesId, series = true) else Node(source.server, item.id, series = false)
@@ -262,9 +263,11 @@ object WatchingMerge {
                 airDate = hint?.item?.premiereDate, target = hint?.ref?.takeIf { available })
         }
         val after = latest?.slot
+        fun follows(slot: Slot): Boolean = after == null || slot.season > after.season ||
+            slot.season == after.season && slot.episode > (after.end ?: after.episode)
         val hints = all.filter { it.kind == Kind.Hint && !it.fromDirectory }.mapNotNull { it.slot }
-        val candidates = (hints + listOfNotNull(directory.firstOrNull { (after == null || it > after) && it !in watched }))
-            .filter { (after == null || it > after) && it !in watched }
+        val candidates = (hints + listOfNotNull(directory.firstOrNull { follows(it) && it !in watched }))
+            .filter { follows(it) && it !in watched }
         val next = candidates.maxOrNull()
         if (next == null) {
             val shown = latest ?: return null
@@ -290,6 +293,21 @@ object WatchingMerge {
         if (seasons.size > 1 && season == null) return null
         val scope = regular.filter { season == null || it.season == season }.sorted()
         if (scope.isEmpty()) return null
+        if (scope.any { it.end != null }) {
+            // Count each episode once even if single files and overlapping discs coexist. A disc's
+            // partial position cannot be split between episodes. Bound work on malformed ranges.
+            if (scope.sumOf { (it.end ?: it.episode).toLong() - it.episode + 1 } > 20_000L) return null
+            val fills = mutableMapOf<Slot, Float>()
+            for (slot in scope) {
+                val fill = if (slot == current && partial > 0f) partial else if (slot in watched) 1f else 0f
+                for (number in slot.episode..(slot.end ?: slot.episode)) {
+                    val key = Slot(slot.season, number)
+                    fills[key] = maxOf(fills[key] ?: 0f, fill)
+                }
+            }
+            val segments = if (fills.size <= 30 && partial == 0f) fills.toSortedMap().values.toList() else null
+            return EpisodeBar(season, fills.size, fills.values.count { it == 1f }, fills.values.average().toFloat(), segments)
+        }
         val seen = scope.count { it in watched && !(it == current && partial > 0f) }
         val fills = scope.map { s -> if (s == current && partial > 0f) partial else if (s in watched) 1f else 0f }
         return EpisodeBar(season, scope.size, seen, fills.sum() / scope.size, fills.takeIf { scope.size <= 30 })

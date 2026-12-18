@@ -6,6 +6,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import okhttp3.Call
+import okhttp3.Callback
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resumeWithException
+import kotlin.coroutines.resume
 import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
@@ -166,15 +172,45 @@ class DirectoryPlaybackStore(private val root: File, private val now: () -> Long
 class SubtitleDownloader(http: OkHttpClient, private val userAgent: (String) -> String) {
     private val http = http.newBuilder().callTimeout(30, TimeUnit.SECONDS).build()
 
+    private class Subtitle(val bytes: ByteArray, val ttl: Long)
+    private val cache = app.zmby.net.RequestCache<String, Subtitle>(8, { it.ttl },
+        maxWeight = 4L * 1024 * 1024, weight = { it.bytes.size.toLong() })
+
     suspend fun download(url: String): ByteArray = withContext(Dispatchers.IO) {
-        http.newCall(Request.Builder().url(url).header("User-Agent", userAgent(url)).build()).execute().use { r ->
-            if (!r.isSuccessful) throw IOException("HTTP ${r.code}")
-            val body = r.body ?: throw IOException("empty response")
-            if (body.contentLength() > LocalStrm.MAX_SUBTITLE_BYTES) throw IOException("too large (${body.contentLength()} bytes)")
-            val bytes = body.byteStream().use { it.readNBytesCompat(LocalStrm.MAX_SUBTITLE_BYTES + 1) }
-            if (bytes.size > LocalStrm.MAX_SUBTITLE_BYTES) throw IOException("too large")
-            bytes
+        val agent = userAgent(url)
+        val key = MessageDigest.getInstance("SHA-256").digest("$agent\n$url".toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        cache.get(key) { fetch(Request.Builder().url(url).header("User-Agent", agent).build()) }.bytes
+    }
+
+    private suspend fun fetch(request: Request): Subtitle = suspendCancellableCoroutine { cont ->
+        val call = http.newCall(request)
+        cont.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) = cont.resumeWithException(e)
+            override fun onResponse(call: Call, response: Response) {
+                try { cont.resume(response.use(::read)) }
+                catch (e: IOException) { cont.resumeWithException(e) }
+            }
+        })
+    }
+
+    private fun read(r: Response): Subtitle {
+        if (!r.isSuccessful) throw IOException("HTTP ${r.code}")
+        val body = r.body ?: throw IOException("empty response")
+        if (body.contentLength() > LocalStrm.MAX_SUBTITLE_BYTES) throw IOException("too large (${body.contentLength()} bytes)")
+        val bytes = body.byteStream().use { it.readNBytesCompat(LocalStrm.MAX_SUBTITLE_BYTES + 1) }
+        if (bytes.size > LocalStrm.MAX_SUBTITLE_BYTES) throw IOException("too large")
+        val control = r.cacheControl
+        val format = r.request.url.encodedPath.substringAfterLast('.', "").lowercase()
+        val age = r.header("Age")?.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+        val ttl = when {
+            control.noCache || control.noStore || r.header("Vary") == "*" || LocalStrm.problem(bytes, format) != null -> 0L
+            control.maxAgeSeconds >= 0 -> (control.maxAgeSeconds - age).coerceIn(0, 180) * 1000L
+            r.header("Expires") != null -> ((r.headers.getDate("Expires")?.time ?: 0) - System.currentTimeMillis()).coerceIn(0, 180_000)
+            else -> 180_000L
         }
+        return Subtitle(bytes, ttl)
     }
 
     private fun java.io.InputStream.readNBytesCompat(limit: Int): ByteArray {
@@ -195,11 +231,14 @@ class LocalStrmPreparer(
     private val download: suspend (String) -> ByteArray,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
+    suspend fun prefetch(url: String) { download(url) }
+
     suspend fun prepare(videoUrl: String, sourceKey: String, stream: MediaStream, subtitleUrl: String): LocalStrmSession {
         val format = ZidooPlayer.externalFormat(stream.codec)
         val bytes = try {
             download(subtitleUrl)
-        } catch (e: Exception) {
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) {
             throw SubtitlePrepareException("字幕下载失败（${e.message ?: e.javaClass.simpleName}）", e)
         }
         LocalStrm.problem(bytes, format)?.let { throw SubtitlePrepareException(it) }
@@ -219,7 +258,8 @@ class LocalStrmPreparer(
         val mainBytes = main?.let { (stream, url) ->
             val bytes = try {
                 download(url)
-            } catch (e: Exception) {
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) {
                 throw SubtitlePrepareException("字幕下载失败（${e.message ?: e.javaClass.simpleName}）", e)
             }
             LocalStrm.problem(bytes, ZidooPlayer.externalFormat(stream.codec))?.let { throw SubtitlePrepareException(it) }

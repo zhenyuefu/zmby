@@ -131,6 +131,7 @@ class HttpExchange(val request: HttpRequest, private val socket: Socket, private
             403 -> "Forbidden"
             404 -> "Not Found"
             405 -> "Method Not Allowed"
+            429 -> "Too Many Requests"
             416 -> "Range Not Satisfiable"
             500 -> "Internal Server Error"
             502 -> "Bad Gateway"

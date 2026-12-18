@@ -14,7 +14,7 @@ object StoreKeys {
     fun work(server: String, item: BaseItemDto, seriesKey: String? = null): String = when (item.type) {
         "Movie" -> external("movie", item)
         "Series" -> external("series", item)
-        "Episode" -> seriesKey?.takeIf { isExternal(it) }?.let { sk ->
+        "Episode" -> seriesKey?.takeIf { isExternal(it) && !item.groupedResource }?.let { sk ->
             val s = item.parentIndexNumber; val e = item.indexNumber
             if (s != null && e != null) "%s:s%02d:e%02d".format(sk, s, e) else null
         }

@@ -126,10 +126,16 @@ object Match {
      * numbers. [aSeries] / [bSeries] are the series items (episodes carry no series IDs).
      */
     fun compareEpisode(a: BaseItemDto, aSeries: BaseItemDto?, b: BaseItemDto, bSeries: BaseItemDto?): PairJudgement {
+        if (a.seriesDisc != null || b.seriesDisc != null) {
+            val disc = a.seriesDisc
+            if (disc == null || disc != b.seriesDisc || aSeries == null || bSeries == null ||
+                compare(aSeries, bSeries).level != PairLevel.Strong) return PairJudgement(PairLevel.None, "盘号或剧集身份不同")
+            return PairJudgement(PairLevel.Plausible, "同剧同盘号 · ${disc.code}")
+        }
         val s1 = a.parentIndexNumber
         val e1 = a.indexNumber
-        if (s1 == null || e1 == null || s1 != b.parentIndexNumber || e1 != b.indexNumber) return PairJudgement(PairLevel.None, "季集号不同")
-        val code = "S$s1 E$e1"
+        if (s1 == null || e1 == null || s1 != b.parentIndexNumber || e1 != b.indexNumber || a.rangeEnd != b.rangeEnd) return PairJudgement(PairLevel.None, "季集号不同")
+        val code = "S$s1 E${a.episodeNumbers}"
         if (aSeries != null && bSeries != null) {
             val series = compare(aSeries, bSeries)
             when {

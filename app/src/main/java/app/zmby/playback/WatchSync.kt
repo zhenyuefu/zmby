@@ -47,7 +47,7 @@ object WatchSyncRules {
     fun targets(played: ServerItem, copies: List<ServerItem>, allowed: (String) -> Boolean): List<ServerItem> =
         copies.filter {
             it.server != played.server && it.server != "catalog" && it.item.type == played.item.type &&
-                allowed(it.server) && !conflicting(played.item, it.item)
+                !played.item.groupedResource && !it.item.groupedResource && allowed(it.server) && !conflicting(played.item, it.item)
         }.distinctBy { it.key }
 
     /** Both carry the same kind of external ID with different values (for an episode, its own IDs). */

@@ -117,6 +117,10 @@ class Settings(context: Context) {
         Disk.write { prefs.edit { putInt(KEY_WATCHED, p) } }
     }
 
+    val detailPrefetch = bool("detail_prefetch", false)
+    val nextPrefetch = bool("next_prefetch", true)
+    val streamBuffer = enumPref("stream_buffer", StreamBuffer.Normal)
+
     /** After an episode is watched, offer the next one (播放 › 播放器). */
     val offerNextEpisode = bool("offer_next_episode", true)
     /** 连播 Up Next: the next-episode prompt counts down and plays it by itself (off: waits for a key). */

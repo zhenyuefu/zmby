@@ -26,6 +26,13 @@ class WatchSyncTest {
     private fun episode(id: String, ids: Map<String, String> = emptyMap()) =
         BaseItemDto(id, name = id, type = "Episode", seriesId = "s-$id", parentIndexNumber = 1, indexNumber = 3, providerIds = ids, runTimeTicks = msToTicks(45 * minute))
 
+    @Test fun multiEpisodeResourcesDoNotExchangeProgressWithSingleEpisodes() {
+        val disc = ServerItem("a", episode("disc").copy(indexNumberEnd = 6))
+        val single = ServerItem("b", episode("single"))
+        assertTrue(WatchSyncRules.targets(disc, listOf(single)) { true }.isEmpty())
+        assertTrue(WatchSyncRules.targets(single, listOf(disc)) { true }.isEmpty())
+    }
+
     // ---- which copies
 
     @Test fun `copies on other servers in the source are written, the played one and catalogue entries never`() {

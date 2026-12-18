@@ -19,6 +19,8 @@ FILES = (
     'build.gradle.kts', 'settings.gradle.kts', 'gradle.properties', 'mise.toml',
     'gradlew', 'gradlew.bat', 'gradle/libs.versions.toml',
     'gradle/wrapper/gradle-wrapper.jar', 'gradle/wrapper/gradle-wrapper.properties',
+    'app/src/main/assets/remote/index.html', 'app/src/main/assets/remote/remote.css',
+    'app/src/main/assets/remote/remote.js',
     'app/build.gradle.kts', 'app/compose-stability.conf', 'app/proguard-rules.pro',
     'devtools/fake-zidoo-player/build.gradle.kts',
     'baselineprofile/build.gradle.kts',
@@ -68,7 +70,7 @@ def selected_files():
             if path.is_symlink():
                 raise ValueError(f'symlink in source tree: {path.relative_to(ROOT)}')
             if path.is_file():
-                if path.suffix not in suffixes:
+                if path.suffix not in suffixes and path.relative_to(ROOT).as_posix() not in FILES:
                     raise ValueError(f'unreviewed file type: {path.relative_to(ROOT)}')
                 paths.add(path.relative_to(ROOT).as_posix())
     return sorted(paths)

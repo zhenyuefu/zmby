@@ -288,6 +288,7 @@ private fun DetailVersionsHost(vm: MovieDetailViewModel, selection: EpisodeSelec
     val view by vm.view.collectAsStateWithLifecycle()
     val versions = view.versions
     val selected = selection.selected(view)
+    DetailPrefetch(selected, selected?.let { tracksFor(it) } ?: TrackChoice())
     CollapsibleSection(accordion, SECTION_VERSIONS, "版本", versionCount(versions, selected), summary = {
         selected?.let { VersionSummary(it, tracksFor(it)) }
             ?: SummaryText(if (versions.searching > 0) "正在查找资源…" else "暂无可播放的版本")

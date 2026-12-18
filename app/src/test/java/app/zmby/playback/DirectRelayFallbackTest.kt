@@ -1,9 +1,10 @@
 package app.zmby.playback
 
 import app.zmby.data.MemoryCapsStore
-import app.zmby.data.Override
+import app.zmby.data.StreamProfile
 import app.zmby.emby.BaseItemDto
 import app.zmby.emby.ClientInfo
+import app.zmby.emby.discEntries
 import app.zmby.emby.EmbyClient
 import app.zmby.emby.ServerSession
 import app.zmby.emby.UaMode
@@ -25,13 +26,81 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 class DirectRelayFallbackTest {
     @get:Rule val temporary = TemporaryFolder()
+    @Test fun choosingTheSecondDiscPinsItsSourceAndStartsNavigationAtZero() = runTest {
+        MockWebServer().use { server ->
+            server.start()
+            val http = OkHttpClient()
+            val client = EmbyClient(http, ClientInfo(device = "test", deviceId = "d", version = "1"))
+            val session = ServerSession(server.url("/").toString(), "u", "token")
+            val caps = MemoryCapsStore()
+            caps.update(session.capsKey) { it.copy(streamProfile = StreamProfile.Standard, rangePrefix = "", streamCheckedAt = System.currentTimeMillis()) }
+            val preparer = PlaybackPreparer(client, StreamProbe(http, "test"), caps)
+            val merged = client.json.decodeFromString(BaseItemDto.serializer(), """{"Type":"Episode","Id":"item","MediaSources":[
+                {"Id":"a","Path":"S2 Disk1.iso"},{"Id":"b","Path":"S2 Disk2.iso"}]}""")
+            val second = merged.discEntries().last()
+            val json = client.json.encodeToString(BaseItemDto.serializer(), second)
+            val handoff = client.json.decodeFromString(BaseItemDto.serializer(), json)
+            server.enqueue(MockResponse().setBody("""{"MediaSources":[
+                {"Id":"a","Container":"iso","DirectStreamUrl":"/first.iso"},
+                {"Id":"b","Container":"iso","DirectStreamUrl":"/second.iso"}]}"""))
+            val result = preparer.prepare(session, handoff, 50_000)
+            val query = requireNotNull(server.takeRequest().requestUrl)
+            assertEquals("b", query.queryParameter("MediaSourceId"))
+            assertEquals("0", query.queryParameter("StartTimeTicks"))
+            assertEquals("b", result.version?.id)
+            assertEquals("/second.iso", java.net.URI(result.launch.uri).path)
+            assertEquals(true, result.launch.extras[ZidooPlayer.EXTRA_BLURAY_MENU])
+            assertEquals(0L, result.startPositionMs)
+        }
+    }
+
+    @Test fun multiEpisodeDiscDefaultsToNavigationButExplicitFeatureWins() = runTest {
+        MockWebServer().use { server ->
+            server.start()
+            val http = OkHttpClient()
+            val client = EmbyClient(http, ClientInfo(device = "test", deviceId = "d", version = "1"))
+            val session = ServerSession(server.url("/").toString(), "u", "token")
+            val caps = MemoryCapsStore()
+            caps.update(session.capsKey) { it.copy(streamProfile = StreamProfile.Standard, rangePrefix = "", streamCheckedAt = System.currentTimeMillis()) }
+            val preparer = PlaybackPreparer(client, StreamProbe(http, "test"), caps)
+            val item = client.json.decodeFromString(BaseItemDto.serializer(),
+                """{"Type":"Episode","Id":"disc","SeriesName":"Test","ParentIndexNumber":1,"IndexNumber":1,"IndexNumberEnd":4}""")
+            assertEquals("Test S01E01-E04", item.displayTitle)
+            assertEquals("S1 E1–4", app.zmby.media.episodeCode(item))
+            assertEquals(null, item.copy(indexNumberEnd = 0).rangeEnd)
+            assertEquals(4, item.copy(indexNumberEnd = null).withEpisodeNumbersFrom(item).rangeEnd)
+            val single = item.copy(indexNumberEnd = null)
+            assertEquals(app.zmby.aggregate.PairLevel.None, app.zmby.aggregate.Match.compareEpisode(item, null, single, null).level)
+            val next = item.copy(id = "next", indexNumber = 5, indexNumberEnd = 8)
+            assertEquals(next, EpisodeContinuation.next(item, listOf(single.copy(indexNumber = 3, id = "three"), next), null))
+            fun enqueue(container: String) = server.enqueue(MockResponse().setBody(
+                """{"MediaSources":[{"Id":"v","Container":"$container","DirectStreamUrl":"/original.$container"}]}"""))
+            enqueue("iso")
+            val menu = preparer.prepare(session, item, 50_000, "v")
+            assertEquals(true, menu.launch.extras[ZidooPlayer.EXTRA_BLURAY_MENU])
+            assertEquals(0L, menu.startPositionMs)
+            enqueue("iso")
+            assertFalse(preparer.prepare(session, item, 0, "v", bluRayMenu = false).menu)
+            enqueue("iso")
+            assertFalse(preparer.prepare(session, single, 0, "v").menu)
+            enqueue("bluray")
+            assertTrue(preparer.prepare(session, item, 0, "v").menu)
+            enqueue("dvd")
+            assertFalse(preparer.prepare(session, item, 0, "v").menu)
+            enqueue("mkv")
+            val combined = preparer.prepare(session, item, 50_000, "v")
+            assertFalse(combined.menu)
+            assertEquals(50_000L, combined.startPositionMs)
+        }
+    }
+
     @Test fun ordinaryStrmSharesInspectionAndPlaybackStillGetsFreshInfo() = runTest {
         MockWebServer().use { server ->
             server.start()
             val http = OkHttpClient()
             val session = ServerSession(server.url("/").toString(), "u", "token", id = "owner")
             val caps = MemoryCapsStore()
-            caps.update(session.capsKey) { it.copy(rangePrefix = "", streamCheckedAt = System.currentTimeMillis()) }
+            caps.update(session.capsKey) { it.copy(streamProfile = StreamProfile.Standard, rangePrefix = "", streamCheckedAt = System.currentTimeMillis()) }
             val preparer = PlaybackPreparer(EmbyClient(http, ClientInfo(device = "test", deviceId = "d", version = "1")),
                 StreamProbe(http, "test"), caps)
             val shown = app.zmby.emby.MediaSourceInfo(id = "v", path = "movie.strm")
@@ -57,7 +126,7 @@ class DirectRelayFallbackTest {
             try {
                 val session = ServerSession(server.url("/").toString(), "user", "token")
                 val caps = MemoryCapsStore()
-                caps.update(session.capsKey) { it.copy(rangePrefix = "", streamCheckedAt = System.currentTimeMillis()) }
+                caps.update(session.capsKey) { it.copy(streamProfile = StreamProfile.Standard, rangePrefix = "", streamCheckedAt = System.currentTimeMillis()) }
                 val preparer = PlaybackPreparer(EmbyClient(http, ClientInfo(device = "test", deviceId = "test", version = "test")), StreamProbe(http, "zmby/test"), caps, relay)
                 server.enqueue(MockResponse().setBody("""{"MediaSources":[{"Id":"disc","Container":"blurayiso","DirectStreamUrl":"/original.blurayiso?signature=keep"}]}"""))
                 val playback = preparer.prepare(session, BaseItemDto(id = "film"), 0, "disc", bluRayMenu = true)
@@ -88,7 +157,7 @@ class DirectRelayFallbackTest {
             try {
                 val session = ServerSession(server.url("/").toString(), "u", "token", id = "owner")
                 val caps = MemoryCapsStore()
-                caps.update(session.capsKey) { it.copy(rangePrefix = "", streamCheckedAt = System.currentTimeMillis()) }
+                caps.update(session.capsKey) { it.copy(streamProfile = StreamProfile.Standard, rangePrefix = "", streamCheckedAt = System.currentTimeMillis()) }
                 val preparer = PlaybackPreparer(EmbyClient(http, ClientInfo(device = "test", deviceId = "d", version = "1")),
                     StreamProbe(http, "test"), caps, relay)
                 val info = """{"MediaSources":[{"Id":"v","Path":"movie.strm","DirectStreamUrl":"/original?signature=one"}]}"""
@@ -122,7 +191,9 @@ class DirectRelayFallbackTest {
             try {
                 val session = ServerSession(server.url("/").toString(), "u", "token", id = "owner")
                 val preparer = PlaybackPreparer(EmbyClient(http, ClientInfo(device = "test", deviceId = "d", version = "1")),
-                    StreamProbe(http, "test"), MemoryCapsStore(), relay)
+                    StreamProbe(http, "test"), MemoryCapsStore().apply {
+                        update(session.capsKey) { it.copy(streamProfile = StreamProfile.Standard) }
+                    }, relay)
                 val info = """{"MediaSources":[{"Id":"v","Path":"movie.strm","DirectStreamUrl":"/object?sig=one"}]}"""
                 val version = app.zmby.emby.MediaSourceInfo(id = "v", name = "电影.iso")
                 server.enqueue(MockResponse().setBody(info))
@@ -149,7 +220,7 @@ class DirectRelayFallbackTest {
         }
     }
 
-    @Test fun `all login identities and redirects start direct and retry only once with the same source`() = runTest {
+    @Test fun `compatibility mode starts direct for all login identities and redirects and retry only once with the same source`() = runTest {
         val server = MockWebServer()
         val requests = CopyOnWriteArrayList<RecordedRequest>()
         server.dispatcher = object : Dispatcher() {
@@ -181,7 +252,7 @@ class DirectRelayFallbackTest {
             for (ua in listOf(UaSetting(), UaSetting(detected = UaMode.Official), UaSetting(mode = UaMode.Official), UaSetting(mode = UaMode.Custom, custom = "Custom/test"))) {
                 for (redirects in listOf(false, true)) for (delivery in ZidooPlayer.SubtitleDelivery.entries) {
                     val session = ServerSession(server.url("/").toString(), "user", "token", serverId = "owner", ua = ua)
-                    caps.update(session.capsKey) { it.copy(rangePrefix = "", streamCheckedAt = System.currentTimeMillis(), redirects = redirects) }
+                    caps.update(session.capsKey) { it.copy(streamProfile = StreamProfile.Standard, rangePrefix = "", streamCheckedAt = System.currentTimeMillis(), redirects = redirects) }
                     val direct = preparer.prepare(session, item, 123_000, "selected", picked = TrackChoice(audio = 2, subtitle = 3), subtitles = delivery)
                     assertEquals(server.url("/video.mkv?api_key=token").toString(), direct.local?.strm?.readText()?.trim() ?: direct.launch.uri)
                     val subtitleBytes = direct.local?.subtitle?.readBytes()
@@ -207,14 +278,6 @@ class DirectRelayFallbackTest {
                     http.newCall(Request.Builder().url(forwardedUrl).build()).execute().use { assertEquals(404, it.code) }
                     try { retry(123_000); fail("second relay attempt allowed") } catch (_: IllegalStateException) { }
                 }
-            }
-            val session = ServerSession(server.url("/").toString(), "user", "token")
-            for (mode in listOf(Override.Off, Override.On)) {
-                caps.update(session.capsKey) { it.copy(relay = mode, rangePrefix = "", streamCheckedAt = System.currentTimeMillis()) }
-                val fixed = preparer.prepare(session, item, 0, "selected")
-                assertNull(fixed.retryWithRelay)
-                assertEquals(mode == Override.On, fixed.launch.uri.startsWith("http://127.0.0.1:") && !fixed.launch.uri.startsWith(server.url("/").toString()))
-                fixed.releaseRelay()
             }
         } finally {
             relay.stop()

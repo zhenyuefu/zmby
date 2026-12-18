@@ -38,12 +38,13 @@ object EpisodeContinuation {
 
     /** Adjacent files may be different releases of the current episode. Skip those first. */
     fun next(current: BaseItemDto, episodes: List<BaseItemDto>, previous: MediaSourceInfo?): BaseItemDto? {
+        if (current.seriesDisc != null) return null
         fun number(item: BaseItemDto): Pair<Int, Int>? = item.indexNumber?.let { (item.parentIndexNumber ?: 0) to it }
         val order = compareBy<Pair<Int, Int>> { it.first }.thenBy { it.second }
-        val here = number(current)
+        val here = number(current)?.let { (season, start) -> season to (current.rangeEnd ?: start) }
         val candidates = if (here != null) episodes.filter { e ->
-            e.id != current.id && e.locationType != "Virtual" && number(e)?.let { order.compare(it, here) > 0 } == true
-        } else episodes.dropWhile { it.id != current.id }.drop(1).filter { it.locationType != "Virtual" }
+            e.id != current.id && e.seriesDisc == null && e.locationType != "Virtual" && number(e)?.let { order.compare(it, here) > 0 } == true
+        } else episodes.dropWhile { it.id != current.id }.drop(1).filter { it.seriesDisc == null && it.locationType != "Virtual" }
         val first = candidates.minWithOrNull(compareBy(order) { number(it) ?: (Int.MAX_VALUE to Int.MAX_VALUE) }) ?: return null
         return candidates.filter { number(it) == number(first) }.maxByOrNull { item ->
             previous?.let { p -> item.mediaSources.maxOfOrNull { score(p, it) } } ?: 0

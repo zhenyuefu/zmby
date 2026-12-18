@@ -73,7 +73,6 @@ import app.zmby.ui.components.Focusable
 import app.zmby.ui.components.GlassChip
 import app.zmby.ui.components.Glyph
 import app.zmby.ui.components.Health
-import app.zmby.ui.components.Icon
 import app.zmby.ui.components.PosterCard2x3
 import app.zmby.ui.components.RowTitle
 import app.zmby.ui.components.SelectableRow
@@ -84,7 +83,6 @@ import app.zmby.search.LiveSearch
 import app.zmby.ui.components.groupCard
 import app.zmby.ui.components.liftShadow
 import app.zmby.ui.components.onFill
-import app.zmby.ui.components.well
 import app.zmby.ui.open
 import app.zmby.ui.rememberInitialFocus
 import app.zmby.ui.rememberRetained
@@ -168,6 +166,7 @@ private fun SearchAsideHost(vm: SearchViewModel, keyA: FocusRequester, candidate
     SearchAside(
         query = query,
         mode = mode,
+        onQueryChange = changeQuery,
         onKey = { changeQuery(vm.query.value + it) },
         onSpace = { val q = vm.query.value; if (q.isNotEmpty() && !q.endsWith(' ')) changeQuery("$q ") },
         onDelete = {
@@ -292,6 +291,7 @@ internal fun returnedLabel(returned: Int, total: Int): String = if (returned >= 
 internal fun SearchAside(
     query: String,
     mode: KeyMode,
+    onQueryChange: (String) -> Unit,
     onKey: (String) -> Unit,
     onSpace: () -> Unit,
     onDelete: () -> Unit,
@@ -324,23 +324,20 @@ internal fun SearchAside(
         Modifier.width(520.dp).fillMaxHeight().background(Z.aside).padding(start = 64.dp, end = 40.dp, top = 64.dp, bottom = 40.dp),
         verticalArrangement = Arrangement.spacedBy(28.dp),
     ) {
-        Row(
-            Modifier.fillMaxWidth().height(84.dp).well(RoundedCornerShape(percent = 50)).padding(horizontal = 28.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Icon(Glyph.Search, size = 30.dp)
-            Text(
-                query.ifEmpty { "影片、剧集" },
-                fontSize = 32.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = if (query.isEmpty()) Z.textTertiary else Z.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Text(if (mode == KeyMode.Pinyin) "拼音" else "ABC", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Z.textSecondary)
-        }
+        Field(
+            label = "搜索",
+            value = query,
+            onChange = onQueryChange,
+            type = androidx.compose.ui.text.input.KeyboardType.Text,
+            placeholder = "影片、剧集",
+            last = true,
+            onSubmit = onSearch,
+            showLabel = false,
+            height = 84.dp,
+            fontSize = 32,
+            leading = Glyph.Search,
+            trailingLabel = if (mode == KeyMode.Pinyin) "拼音" else "ABC",
+        )
         Column(
             Modifier.onFocusChanged { keyboardFocused = it.hasFocus }.focusGroup(),
             verticalArrangement = Arrangement.spacedBy(28.dp),

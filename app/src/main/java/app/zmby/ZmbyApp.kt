@@ -208,6 +208,7 @@ class ZmbyApp : Application(), ImageLoaderFactory {
     fun takeHandoff(token: String?): PlayHandoff = token?.let { handoffs.remove(it) } ?: PlayHandoff()
 
     /** The LAN log server; [lanAddress] is what to type on the Mac, or null while it is off. */
+    internal val remote by lazy { app.zmby.remote.PhoneRemote(this) }
     val lanServer = LanServer()
     private val _lanAddress = MutableStateFlow<String?>(null)
     val lanAddress: StateFlow<String?> = _lanAddress.asStateFlow()
@@ -283,7 +284,7 @@ class ZmbyApp : Application(), ImageLoaderFactory {
             .build()
         emby = EmbyClient(http, info)
         capsStore = PrefsCapsStore(this)
-        relay = StreamRelay(http, emby.clientInfo.userAgent)
+        relay = StreamRelay(http, emby.clientInfo.userAgent, buffer = { settings.streamBuffer.value })
         val playbackStore = MediaStorePlaybackStore(contentResolver)
         val subtitleAgent = { url: String -> (if (::library.isInitialized) library.agentFor(url) else null) ?: info.userAgent }
         localStrm = LocalStrmPreparer(playbackStore, SubtitleDownloader(http, subtitleAgent)::download)
@@ -350,7 +351,8 @@ class ZmbyApp : Application(), ImageLoaderFactory {
         playbackArtwork = app.zmby.playback.PlaybackArtworkResolver(catalog::cached,
             { server, id -> store.detail(server, id)?.item }, { library.backdrop(it) }, { library.logo(it) }, artworkServer::cached)
         preparer = PlaybackPreparer(emby, StreamProbe(http, emby.clientInfo.userAgent), capsStore, relay, localStrm,
-            artwork = { session, item -> playbackArtwork.resolve(session.id, item) }, proxied = proxyRoutes::proxies)
+            artwork = { session, item -> playbackArtwork.resolve(session.id, item) }, proxied = proxyRoutes::proxies,
+            line = { session -> registry.get(session.id)?.takeIf { it.session == session }?.let { it.config.lineId to it.latencyMs } })
         // Server answers also kept in Room for their freshness (统一数据层 ①③), per server login.
         val results = app.zmby.store.RoomResultStore(store.db.repoCache())
         fanOut = FanOut(registry, cacheContext = { registry.session(it) }, results = results,
@@ -566,6 +568,7 @@ class ZmbyApp : Application(), ImageLoaderFactory {
     /** Persist a manual mark before syncing confirmed copies. An episode keeps its own identity. */
     suspend fun setWatched(ref: ServerItem, played: Boolean, instances: List<ServerItem>): Int =
         appScope.async(Dispatchers.IO) {
+            if (ref.item.seriesDisc != null) return@async 0
             watchedWrites.withLock {
                 val data = (ref.item.userData ?: app.zmby.emby.UserItemData()).copy(
                     played = played, playbackPositionTicks = 0, lastPlayedDate = java.time.Instant.now().toString())
@@ -577,7 +580,9 @@ class ZmbyApp : Application(), ImageLoaderFactory {
                 record(ref)
                 home.watching.invalidate()
                 if (played) watchlist.removeStarted(listOf(ref.copy(item = ref.item.copy(userData = data))))
-                val known = (instances + ref).filter { it.server != "catalog" && it.item.type == ref.item.type }.groupBy { it.server }
+                val known = (instances + ref).filter {
+                    it.server != "catalog" && it.item.type == ref.item.type && it.item.seriesDisc == null && it.item.rangeEnd == ref.item.rangeEnd
+                }.groupBy { it.server }
                 val ids = ref.item.providerIds.map { (key, id) -> "${key.lowercase()}.$id" }
                 val servers = registry.enabled.map { it.id }.filter { it in known || ids.isNotEmpty() }
                 val results = fanOut.all(servers, FanOut.SEARCH_TIMEOUT_MS) { server ->
@@ -591,7 +596,7 @@ class ZmbyApp : Application(), ImageLoaderFactory {
                         // must also carry the same season and episode number.
                         val extra = library.byProviderIds(server, requireNotNull(ref.item.type), ids)
                             .filter { app.zmby.catalog.ResourceMapping.same(ref.item, it) && knownCopies.none { copy -> copy.item.id == it.id } }
-                            .filter { ref.item.type != "Episode" || it.parentIndexNumber == ref.item.parentIndexNumber && it.indexNumber == ref.item.indexNumber }
+                            .filter { ref.item.type != "Episode" || it.parentIndexNumber == ref.item.parentIndexNumber && it.indexNumber == ref.item.indexNumber && it.rangeEnd == ref.item.rangeEnd && it.seriesDisc == null }
                         for (item in extra.distinctBy { it.id }) {
                             library.setPlayed(server, item.id, played)
                             record(ServerItem(server, item))

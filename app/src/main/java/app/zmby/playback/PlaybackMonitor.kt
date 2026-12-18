@@ -51,10 +51,12 @@ data class MonitorConfig(
     /** Re-seek after startup only if the player opened further away than this from the requested start. */
     val seekToleranceMs: Long = 10_000,
     val bluRayMenu: Boolean = false,
+    // A title ending inside a multi-episode disc gives no evidence that the whole disc was watched.
+    val multipleTitles: Boolean = false,
 ) {
     companion object {
-        fun forDisc(disc: DiscFormat?, bluRayMenu: Boolean = false): MonitorConfig =
-            if (disc != null) MonitorConfig(startupTimeoutMs = 180_000, bluRayMenu = bluRayMenu)
+        fun forDisc(disc: DiscFormat?, bluRayMenu: Boolean = false, multiEpisode: Boolean = false): MonitorConfig =
+            if (disc != null) MonitorConfig(startupTimeoutMs = 180_000, bluRayMenu = bluRayMenu, multipleTitles = multiEpisode)
             else MonitorConfig()
     }
 }
@@ -84,8 +86,10 @@ class PlaybackMonitor(
     private val overlay: MonitorOverlay? = null,
     /** Application lifetime: finishing a playback drains reports after its polling job is cancelled. */
     reportScope: CoroutineScope,
+    private val nearEnd: () -> Unit = {},
 ) {
-    private val reports = PlaybackReportQueue(reportScope, reporter, session)
+    private var warmed = false
+    private val reports = if (config.multipleTitles) null else PlaybackReportQueue(reportScope, reporter, session)
     /** Seeks the overlay made (a button), applied on the next poll like zmby's own skips. */
     private val overlaySeeks = java.util.concurrent.ConcurrentLinkedQueue<Long>()
 
@@ -102,6 +106,17 @@ class PlaybackMonitor(
         private set
     private var fileKey: String? = null
     private var finished = false
+    private var sample: ZidooStatus? = null
+    private var sampledAt = 0L
+
+    /** Phone controls are available only while following this playback's own file. */
+    internal fun remoteSample(): ZidooStatus? =
+        sample?.takeIf { !finished && started && now() - sampledAt in 0..3000 }
+
+    private fun sample(status: ZidooStatus) {
+        sample = status
+        sampledAt = now()
+    }
     private var tracker: SessionTracker? = null
 
     suspend fun watch() {
@@ -118,18 +133,27 @@ class PlaybackMonitor(
                 previous = target
                 lastPositionMs = target
                 tracker?.seeked(now(), target)
-                reports.progress(target, lastPaused, tracker?.snapshot(), boundary = true)
+                reports?.progress(target, lastPaused, tracker?.snapshot(), boundary = true)
                 lastReport = now()
             }
-            val status = player.status() ?: continue
-            if (!isFeatureDuration(status.durationMs)) continue
+            val status = player.status()
+            if (status == null || !isFeatureDuration(status.durationMs)) {
+                sample = null
+                continue
+            }
             if (fileKey != null && status.fileKey != null && status.fileKey != fileKey) {
+                sample = null
                 // The player moved on to another file; it is no longer ours to report.
                 ZLog.w(TAG, "player opened another file; stop following")
                 overlay?.onLost()
                 return
             }
+            sample(status)
             overlay?.onSample(status.positionMs, status.durationMs, status.playing)
+            if (!warmed && status.playing && status.positionMs > 0 && status.durationMs - status.positionMs in 1..120_000L) {
+                warmed = true
+                nearEnd()
+            }
             if (status.positionMs > 0) lastPositionMs = status.positionMs
             if (status.durationMs > 0) lastDurationMs = status.durationMs
             tracker?.sample(now(), status.positionMs, status.playing)
@@ -151,7 +175,7 @@ class PlaybackMonitor(
                     lastPositionMs = target
                     tracker?.seeked(now(), target)
                     overlay?.onSeeked(target)
-                    reports.progress(target, paused, tracker?.snapshot(), boundary = true)
+                    reports?.progress(target, paused, tracker?.snapshot(), boundary = true)
                     lastReport = now()
                     lastPaused = paused
                     continue
@@ -160,7 +184,7 @@ class PlaybackMonitor(
             val due = now() - lastReport >= config.reportIntervalMs
             if (due || paused != lastPaused) {
                 ZLog.d(TAG, "poll pos=${status.positionMs}ms/${status.durationMs}ms ${if (paused) "paused" else "playing"}")
-                lastPositionMs?.let { reports.progress(it, paused, tracker?.snapshot(), boundary = paused != lastPaused) }
+                lastPositionMs?.let { reports?.progress(it, paused, tracker?.snapshot(), boundary = paused != lastPaused) }
                 lastReport = now()
                 lastPaused = paused
             }
@@ -198,6 +222,7 @@ class PlaybackMonitor(
                     if (ok) position = startPositionMs
                 }
                 lastPositionMs = position.takeIf { it > 0 }
+                sample(status.copy(positionMs = position))
                 started = true
                 onStarted()
                 if (session != null) {
@@ -205,7 +230,7 @@ class PlaybackMonitor(
                     tracker = SessionTracker(at, position, status.playing)
                 }
                 overlay?.onSample(position, status.durationMs, status.playing)
-                reports.start(now(), position, recordSession = tracker != null)
+                reports?.start(now(), position, recordSession = tracker != null)
                 return true
             }
             val wait = if (config.bluRayMenu && now() - startedAt >= 10_000) config.startupPollMs.coerceAtLeast(2_000) else config.startupPollMs
@@ -218,6 +243,7 @@ class PlaybackMonitor(
     // The disc can report its intro and language menu as separate 1–20 second videos.
     private fun isFeatureDuration(durationMs: Long?): Boolean {
         if (!config.bluRayMenu) return true
+        if (config.multipleTitles) return durationMs != null && durationMs >= 30_000L
         val minimum = runtimeMs?.takeIf { it > 0 }?.div(2) ?: 30_000L
         return durationMs != null && durationMs >= minimum
     }
@@ -225,8 +251,9 @@ class PlaybackMonitor(
     private fun featureRuntime(result: ZidooResult?): Long? =
         runtimeMs?.takeIf { it > 0 } ?: result?.durationMs?.takeIf(::isFeatureDuration) ?: lastDurationMs
 
-    /** The local completion decision is available even while a server is draining reports. */
+    /** The local completion decision is available even while a server is draining reports?. */
     fun outcome(result: ZidooResult?): PlaybackOutcome {
+        if (config.multipleTitles) return PlaybackOutcome(null, false)
         val runtime = featureRuntime(result)
         val featureResult = result?.takeIf { isFeatureDuration(it.durationMs) }
         val position = resolveFinalPosition(featureResult, lastPositionMs, runtime)
@@ -245,16 +272,16 @@ class PlaybackMonitor(
         val (position, watched) = outcome(result)
         ZLog.i(TAG, "finish result=$result lastPolled=${lastPositionMs}ms runtime=${runtime}ms -> final=${position}ms watched=$watched")
         if (position == null) {
-            reports.finish(null, runtime, false, tracker?.snapshot())
+            reports?.finish(null, runtime, false, tracker?.snapshot())
             return PlaybackOutcome(null, false)
         }
         if (!started) {
             // The status API never saw the player (e.g. it is disabled), but the result says it played.
-            reports.start(now(), startPositionMs, recordSession = false)
+            reports?.start(now(), startPositionMs, recordSession = false)
             started = true
             if (result?.failed != true && (position > 0 || result?.completed == true)) onStarted()
         }
-        reports.finish(position, runtime, watched, tracker?.snapshot())
+        reports?.finish(position, runtime, watched, tracker?.snapshot())
         return PlaybackOutcome(position, watched)
     }
 }

@@ -10,6 +10,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import app.zmby.data.ServerItem
+import app.zmby.emby.episodeNumbers
 import app.zmby.data.withPlaybackProgress
 import app.zmby.ui.components.ActionFeedback
 import app.zmby.ui.components.ActionIconButton
@@ -51,8 +52,8 @@ internal fun actionTip(action: HeaderAction, on: Boolean = false, busy: Boolean 
 }
 
 /** 「已标记第 7 集为已观看 · 家里 NAS」; a movie has no episode part. */
-internal fun watchedNotice(episode: Int?, played: Boolean, server: String?): String =
-    listOfNotNull("已标记${episode?.let { "第 $it 集" }.orEmpty()}为${if (played) "已观看" else "未观看"}", server).joinToString(" · ")
+internal fun watchedNotice(episode: Int?, played: Boolean, server: String?, end: Int? = null): String =
+    listOfNotNull("已标记${episode?.let { "第 ${episodeNumbers(it, end)} 集" }.orEmpty()}为${if (played) "已观看" else "未观看"}", server).joinToString(" · ")
 
 /** 「没能加入待看 · 公益服 A 连接超时」: what failed, then where and why. */
 internal fun failureNotice(action: String, server: String?, reason: String?): String =
@@ -112,7 +113,7 @@ internal fun WatchedAction(ref: ServerItem?, instances: List<ServerItem> = empty
         val episode = target.item.indexNumber.takeIf { target.item.type == "Episode" }
         runAction(scope, feedback, { busy = it },
             failure = { e -> failureNotice(if (mark) "标记为已观看" else "标记为未观看", server, e.userMessage()) },
-            success = { watchedNotice(episode, mark, server) + if (unsynced > 0) " · 已存本地，$unsynced 台尚未同步" else "" }) {
+            success = { watchedNotice(episode, mark, server, target.item.rangeEnd) + if (unsynced > 0) " · 已存本地，$unsynced 台尚未同步" else "" }) {
             unsynced = app.setWatched(target, mark, instances)
         }
     }, on = played, busy = busy, enabled = enabled, solidWhenOn = false, focusKey = "action:watched")

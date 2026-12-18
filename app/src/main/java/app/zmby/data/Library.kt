@@ -587,6 +587,19 @@ class Library(
 
     suspend fun nextUp(server: String, seriesId: String) = emby.nextUp(session(server), seriesId).items.firstOrNull()
 
+    private data class NextKey(val session: ServerSession, val item: String)
+    private val nextDetails = app.zmby.net.RequestCache<NextKey, BaseItemDto>(4, { 180_000L })
+
+    /** Shared by the end-of-episode warmup and the actual transition. Keep no signed stream URLs. */
+    suspend fun nextDetail(server: String, id: String): BaseItemDto = withContext(Dispatchers.IO) {
+        val login = session(server)
+        nextDetails.get(NextKey(login, id)) {
+            val full = emby.item(login, id)
+            require(full.id == id)
+            full.copy(path = app.zmby.media.displayPath(full.path), mediaSources = full.mediaSources.map { it.forDisplayCache() })
+        }
+    }
+
     /** The episode after [episode] in series order (across seasons), on the same server, or null at the end. */
     suspend fun nextEpisode(episode: ServerItem, previous: MediaSourceInfo? = null): BaseItemDto? = withContext(Dispatchers.Default) {
         val seriesId = episode.item.seriesId ?: return@withContext null
@@ -735,7 +748,9 @@ class Library(
     }
 
     fun capsOf(server: String): ServerCaps = caps.get(session(server).capsKey)
-    fun setRelayOverride(server: String, o: Override) { caps.update(session(server).capsKey) { it.copy(relay = o) } }
+    fun setStreamProfile(server: String, profile: StreamProfile) {
+        caps.update(session(server).capsKey) { it.copy(streamProfile = profile) }
+    }
     fun setPinyinOverride(server: String, o: Override) { caps.update(session(server).capsKey) { it.copy(pinyinOverride = o) } }
 
     /**

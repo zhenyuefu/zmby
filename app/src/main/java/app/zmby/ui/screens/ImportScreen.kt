@@ -76,6 +76,11 @@ fun ImportScreen(onDone: () -> Unit, onBackup: () -> Unit = {}, backupTab: Boole
         else if (asked) { withFrameNanos { }; runCatching { done.requestFocus() } }
     }
     pending?.let { request ->
+        // The device asking to export or replace data must not approve its own request.
+        DisposableEffect(request.id) {
+            app.remote.localConfirmation = true
+            onDispose { app.remote.localConfirmation = false }
+        }
         ApprovalPanel(request, now) { allow -> session.answer(request.id, allow) }
         return
     }

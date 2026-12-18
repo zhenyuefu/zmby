@@ -247,6 +247,85 @@ class SeriesPipelineTest {
         h.close()
     }
 
+    @Test fun flatSeasonListsDiscsInNumericOrderWithoutTreatingDiscAsEpisode() = runTest {
+        val fake = Fake().apply {
+            seasons = listOf(season("flat", 1).copy(indexNumber = null))
+            episodes["flat"] = listOf("s2 disk2", "s1 disk2", "s2 disk1", "s1 disk1").map {
+                episode(it, 1, 1).copy(path = "$it.iso")
+            }
+        }
+        val h = Harness(this, fake)
+        advanceUntilIdle()
+        assertEquals(listOf(1, 2), h.pipeline.shape.value.seasons.map { it.number })
+        for (n in listOf(1, 2, 1)) {
+            h.pipeline.chooseSeason(n)
+            advanceUntilIdle()
+            val rows = h.pipeline.state.value.episodes
+            assertEquals(listOf("s$n:d1", "s$n:d2"), rows.map { it.key })
+            assertEquals(listOf("s$n disk1", "s$n disk2"), rows.map { it.resources.single().item.id })
+            assertTrue(rows.all { it.item.indexNumber == null && it.canonical == null })
+            assertEquals(2, h.pipeline.shape.value.discCount)
+            assertEquals(0, h.pipeline.shape.value.episodeCount)
+            val disc = rows.last().item
+            assertEquals("蓝光导航 S$n D2", seriesActionLabel(disc, disc, app.zmby.media.DiscFormat.Iso, 55_000))
+        }
+        assertEquals(listOf("flat"), fake.episodeCalls)
+        h.close()
+    }
+
+    @Test fun catalogKeepsDiscsSeparateFromTheGuessedEpisodeAndHidesUnbackedSlots() = runTest {
+        val fake = Fake().apply {
+            catalogPages[1] = (1..5).map { CatalogEpisode("10$it", 1, it, "Episode $it") }
+            val disc = episode("image", 1, 1).copy(path = "S1 Disk10.iso", providerIds = mapOf("Tmdb" to "101"))
+            resourceFlow = flowOf(Outcome.Ok("a", listOf(ResourceBatch("a", listOf(
+                ServerItem("a", disc), ServerItem("a", episode("single", 1, 1)),
+                ServerItem("a", disc.copy(id = "second", path = "S1 Disk2.iso", indexNumber = null))), true)), 1))
+        }
+        val h = Harness(this, fake, canonical = tmdbWork)
+        advanceUntilIdle()
+        val data = h.pipeline.state.value
+        assertEquals(listOf("second", "image", "single"), data.episodes.map { it.resources.single().item.id })
+        assertTrue(data.mapped.unmatched.isEmpty())
+        assertEquals(listOf("single"), data.mapped.matched.getValue("101").map { it.item.id })
+        h.close()
+    }
+
+    @Test fun serverSeasonCountsEpisodesAcrossDiscsAndDuplicates() = runTest {
+        val fake = Fake().apply {
+            seasons = listOf(season("s1", 1).copy(childCount = 3))
+            episodes["s1"] = listOf(episode("d1", 1, 1).copy(indexNumberEnd = 4),
+                episode("single", 1, 1), episode("d2", 1, 5).copy(indexNumberEnd = 8))
+        }
+        val h = Harness(this, fake)
+        advanceUntilIdle()
+        val data = h.pipeline.state.value
+        assertEquals(8, SeriesShape.of(data).selectedSeason?.episodes)
+        val disc = data.episodes.first().item
+        assertEquals("蓝光导航 S1 E1–4", seriesActionLabel(disc, disc, app.zmby.media.DiscFormat.Iso, 45_000))
+        assertEquals("北岸潮汐 · 当前第 1–4 集", quickPickSubtitle("北岸潮汐", disc.indexNumber, disc.rangeEnd))
+        h.close()
+    }
+
+    @Test fun discAndSingleAtTheSameSlotKeepSeparateResourcesAndFocus() = runTest {
+        val disc = episode("disc", 1, 1).copy(indexNumberEnd = 4)
+        val fake = Fake().apply {
+            catalogPages[1] = (1..5).map { CatalogEpisode("10$it", 1, it, "Episode $it") }
+            next = disc
+            resourceFlow = flowOf(Outcome.Ok("a", listOf(ResourceBatch("a", listOf(
+                ServerItem("a", episode("single", 1, 1)), ServerItem("a", disc),
+                ServerItem("a", episode("three", 1, 3))), true)), 1))
+        }
+        val h = Harness(this, fake, canonical = tmdbWork)
+        advanceUntilIdle()
+        val rows = h.pipeline.state.value.episodes
+        assertEquals(listOf("1", "1–4", "3", "5"), rows.map { it.item.episodeNumbers })
+        assertEquals(listOf("a:single"), rows[0].resources.map { it.key })
+        assertEquals(listOf("a:disc"), rows[1].resources.map { it.key })
+        assertEquals(rows.size, rows.distinctBy { it.key }.size)
+        assertEquals(rows[1].key, h.pipeline.currentKey.value)
+        h.close()
+    }
+
     @Test fun `with the catalogue work already cached the next to watch still decides the episode`() = runTest {
         val work = CatalogWork(CatalogId("tmdb", "tv", "10"), "Test", ids = mapOf("Tmdb" to "10"),
             seasons = listOf(CatalogSeason(1, "第 1 季", 2), CatalogSeason(2, "第 2 季", 2)))

@@ -20,6 +20,7 @@ import app.zmby.data.ServerStatus
 import app.zmby.data.SourceFeature
 import app.zmby.data.withPlaybackProgress
 import app.zmby.emby.BaseItemDto
+import app.zmby.emby.sourcesForDisc
 import app.zmby.emby.UserItemData
 import app.zmby.log.ZLog
 import app.zmby.aggregate.Keys
@@ -74,11 +75,11 @@ internal class ServerVersionLookup(private val app: ZmbyApp, private val scope: 
         val cached: Map<String, ServerVersions.Found>,
         val forKey: String?,
     ) {
-        val identity: Any get() = listOf(server, item.id)
+        val identity: Any get() = listOf(server, item.id, item.seriesDisc?.key)
     }
 
     private class Found(val identity: Any?, val map: Map<String, ServerVersions>)
-    private data class LookupKey(val server: String, val itemId: String, val type: String?, val seriesId: String?, val lookUp: Boolean)
+    private data class LookupKey(val server: String, val identity: Any, val type: String?, val seriesId: String?, val lookUp: Boolean)
 
     private val input = MutableStateFlow<Input?>(null)
     private val found = MutableStateFlow(Found(null, emptyMap()))
@@ -110,14 +111,14 @@ internal class ServerVersionLookup(private val app: ZmbyApp, private val scope: 
 
     init {
         scope.launch {
-            combine(input.filterNotNull().map { LookupKey(it.server, it.item.id, it.item.type, it.series?.id, it.lookUp) }.distinctUntilChanged(), others.filterNotNull(), retry) { k, o, _ -> k to o }
+            combine(input.filterNotNull().map { LookupKey(it.server, it.identity, it.item.type, it.series?.id, it.lookUp) }.distinctUntilChanged(), others.filterNotNull(), retry) { k, o, _ -> k to o }
                 .collectLatest { (key, todoServers) ->
                     val now = input.value ?: return@collectLatest
                     if (todoServers.isEmpty() || !key.lookUp) return@collectLatest
                     val todo = todoServers.filter { it !in foundFor(now.identity) }
                     if (todo.isEmpty()) return@collectLatest
                     val flow = when {
-                        now.item.type == "Episode" && now.series != null -> app.versions.episode(todo, now.item, now.series)
+                        (now.item.type == "Episode" || now.item.seriesDisc != null) && now.series != null -> app.versions.episode(todo, now.item, now.series)
                         now.item.type == "Movie" || now.item.type == "Video" -> app.versions.movie(todo, now.item)
                         else -> return@collectLatest
                     }
@@ -130,12 +131,12 @@ internal class ServerVersionLookup(private val app: ZmbyApp, private val scope: 
         }
         scope.launch {
             combine(input.filterNotNull().map { i ->
-                (i.identity to (i.lookUp && i.item.mediaSources.any { it.loadingResource }))
+                (i.identity to (i.lookUp && i.item.needsSources()))
             }.distinctUntilChanged(), retry) { key, _ -> key }.collectLatest { (identity, pending) ->
                 if (!pending) return@collectLatest
                 val i = input.value?.takeIf { it.identity == identity } ?: return@collectLatest
                 val result = try {
-                    val sources = app.library.displaySources(i.server, i.item)
+                    val sources = i.item.sourcesForDisc(app.library.displaySources(i.server, i.item))
                     ServerVersions.Found(i.server, i.item, sources, Verdict(Confidence.Strong, "当前服务器"))
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) { ServerVersions.Failed(i.server, "片源未就绪", false, FanOut.isTransient(e)) }
@@ -160,9 +161,12 @@ internal class ServerVersionLookup(private val app: ZmbyApp, private val scope: 
         }
     }
 
+    private fun BaseItemDto.needsSources() = mediaSources.any { it.loadingResource } ||
+        seriesDisc != null && mediaSources.isEmpty()
+
     private fun compute(i: Input, found: Map<String, ServerVersions>, servers: List<ServerStatus>, rankPrefs: VersionPrefs, others: List<String>): VersionsState {
         val self = servers.firstOrNull { it.id == i.server }
-        val selfPending = i.item.mediaSources.any { it.loadingResource }
+        val selfPending = i.item.needsSources()
         val selfResult = found[i.server]
         val item = if (selfPending && selfResult is ServerVersions.Found) i.item.copy(mediaSources = selfResult.sources) else i.item
         val (groups, othersFailed) = versionCards(self, item, servers.filter { it.id in others }, found, i.cached)
@@ -208,7 +212,14 @@ internal class CatalogVersionLookup(private val app: ZmbyApp, private val scope:
         val manual: Pair<String, String>?,
         val lookUp: Boolean,
         val directoryPending: Boolean,
-    )
+    ) {
+        val lookupKey: Any get() {
+            val key = catalogVersionKey(work, episode)
+            val item = resources.firstOrNull()?.item
+            item?.seriesDisc?.let { return listOf(key, it.key) }
+            return item?.rangeEnd?.let { listOf(key, item.indexNumber, it) } ?: key
+        }
+    }
 
     /** What the input means with the current data sources. */
     private data class Scope(val allowed: List<String>, val lookupKey: Any, val targets: List<String>, val contexts: Map<String, Any?>, val stateKey: Any)
@@ -224,7 +235,7 @@ internal class CatalogVersionLookup(private val app: ZmbyApp, private val scope:
 
     private fun scopeOf(i: Input, aggregating: List<String>): Scope {
         val allowed = (aggregating + i.resources.map { it.server } + listOfNotNull(i.initial?.server)).distinct()
-        val lookupKey = catalogVersionKey(i.work, i.episode)
+        val lookupKey = i.lookupKey
         val targets = if (i.work.ref.kind == "movie") allowed else i.resources.map { it.server }.distinct()
         val contexts = targets.associateWith { server ->
             listOf(i.resources.filter { it.server == server }.map { it.key }.sorted(),
@@ -313,7 +324,7 @@ internal class CatalogVersionLookup(private val app: ZmbyApp, private val scope:
 
     private suspend fun lookUp(a: Active) {
         val (i, s) = a
-        if (i.work.ref.kind == "tv" && i.episode == null) { results.value = Results(s.stateKey, emptyMap(), emptyList()); return }
+        if (i.work.ref.kind == "tv" && i.episode == null && i.resources.firstOrNull()?.item?.seriesDisc == null) { results.value = Results(s.stateKey, emptyMap(), emptyList()); return }
         if (!i.lookUp) return
         results.update { r -> if (r.stateKey == s.stateKey) Results(r.stateKey, r.map.filterKeys { it in s.targets }, s.targets) else r }
         // The shared (and stored) answer is each copy's item and source; versions are made from it
@@ -329,9 +340,9 @@ internal class CatalogVersionLookup(private val app: ZmbyApp, private val scope:
                 (fetched + listOfNotNull(direct)).filter { ResourceMapping.same(i.work.item(), it) }.distinctBy { it.id }
             } else i.resources.filter { it.server == server }.map { it.item }
             items.flatMap { item ->
-                val full = app.library.resourceItem(server, item.id)
+                val full = app.library.resourceItem(server, item.id).withEpisodeNumbersFrom(item)
                 require(full.id == item.id && full.type == item.type) { "片源身份发生变化" }
-                val sources = app.library.displaySources(server, full)
+                val sources = item.sourcesForDisc(app.library.displaySources(server, full))
                 sources.map { StoredCopy(full, it) }
             }
         }.collect { stored ->
@@ -352,7 +363,8 @@ internal class CatalogVersionLookup(private val app: ZmbyApp, private val scope:
             if (o.value.isEmpty()) null else VersionGroup(status, o.value.map { v ->
                 val item = v.ref.withPlaybackProgress(progress).item
                 Version(status, item.copy(originalLanguage = item.originalLanguage ?: i.work.originalLanguage), v.source, i.episode)
-            }, "")
+            }, if (i.resources.firstOrNull()?.item?.seriesDisc != null) "同剧同盘号 · 可能匹配" else "",
+                possible = i.resources.firstOrNull()?.item?.seriesDisc != null)
         }.sortedBy { it.server.order }
         val prefs = rankPrefs.copy(manual = i.manual)
         val all = groups.flatMap { it.versions }
@@ -417,7 +429,7 @@ internal class VersionPresenter(
     private val versions: kotlinx.coroutines.flow.Flow<Pair<EpisodeRow?, VersionsState>> = queries.onEach { (_, q) -> ask(q) }.flatMapLatest { (row, q) ->
         when (q) {
             is VersionQuery.Catalog -> catalogVersions.state.map { t ->
-                row to (t?.takeIf { it.identity == catalogVersionKey(q.input.work, q.input.episode) }?.value ?: catalogVersions.computeNow(q.input))
+                row to (t?.takeIf { it.identity == q.input.lookupKey }?.value ?: catalogVersions.computeNow(q.input))
             }
             is VersionQuery.Server -> serverVersions.state.map { t ->
                 row to (t?.takeIf { it.identity == q.input.identity }?.value ?: serverVersions.computeNow(q.input))

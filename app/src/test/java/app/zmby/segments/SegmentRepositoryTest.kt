@@ -47,6 +47,16 @@ class SegmentRepositoryTest {
 
     @After fun close() = db.close()
 
+    @Test fun `phone editing season leaves this episode override intact`() = runBlocking {
+        repo.saveManual(key, ManualMarks(introEndMs = 45_000))
+        val season = requireNotNull(SegmentRepository.seasonKey(key))
+        repo.saveManual(season, ManualMarks(introEndMs = 60_000, creditsStartMs = 2_100_000))
+        val saved = repo.manual(key)
+        assertEquals(45_000L, saved.episode.inheriting(saved.season).introEndMs)
+        assertEquals(2_100_000L, saved.episode.inheriting(saved.season).creditsStartMs)
+        assertEquals(60_000L, saved.season.introEndMs)
+    }
+
     @Test fun `providers answer once and are cached, nothing-there for a day`() = runBlocking {
         val plan = repo.plan(ep, series, key, 2_700_000) { emptyList() }
         assertEquals(SegmentProvider.TheIntroDB, plan[SegmentKind.Intro]?.first)

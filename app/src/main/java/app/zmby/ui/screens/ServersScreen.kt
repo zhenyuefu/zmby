@@ -48,6 +48,7 @@ import app.zmby.emby.UaSetting
 import app.zmby.emby.UaMode
 import app.zmby.data.LibraryView
 import app.zmby.data.Override
+import app.zmby.data.StreamProfile
 import app.zmby.data.ServerStatus
 import app.zmby.net.displayAddress
 import app.zmby.ui.Nav
@@ -332,15 +333,19 @@ private fun OptionsCard(s: ServerStatus, onRemoved: () -> Unit) {
                 })
             }
         }
-        val stream = when (caps.redirects) {
-            true -> "检测：302 跳转到网盘直链"
-            false -> "检测：直接返回文件"
-            null -> "检测：尚未播放过"
-        }.let { if (caps.relay == Override.Auto) "自动：先直连，播放失败后尝试一次本地转发；$it" else it }
-        ChoiceSetting("取流方式", listOf("自动", "本地转发", "直连"), caps.relay.ordinal, { i ->
-            library.setRelayOverride(s.id, Override.entries[i])
+        val profile = caps.streamProfile
+        val hint = when {
+            profile != StreamProfile.Auto || caps.streamLine != s.config.lineId ||
+                caps.streamStale(System.currentTimeMillis()) -> profile.hint
+            caps.streamDelivery != null -> requireNotNull(caps.streamDelivery).hint
+            caps.redirects == true -> "检测到视频跳转，按最终视频响应选择取流策略"
+            caps.redirects == false -> "当前线路支持分段读取，根据片源、延迟和码率自动选择"
+            else -> profile.hint
+        }
+        ChoiceSetting("播放网络优化", StreamProfile.entries.map { it.label }, profile.ordinal, { i ->
+            library.setStreamProfile(s.id, StreamProfile.entries[i])
             caps = library.capsOf(s.id)
-        }, sub = stream)
+        }, sub = hint)
         ChoiceSetting("优先级 ${s.order + 1}", listOf("上移", "下移"), -1, { i -> registry.move(s.id, if (i == 0) -1 else 1) })
         if (s.health == Health.Off && s.coolingUntil > System.currentTimeMillis()) {
             ValueSetting("连续失败，暂时跳过", "立即重试", onClick = { registry.retry(s.id) })

@@ -57,6 +57,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        zmby.remote.resumed()
         jank?.isTrackingEnabled = true
     }
 
@@ -68,7 +69,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun App(activity: android.app.Activity) {
+private fun App(activity: MainActivity) {
     val library = androidx.compose.ui.platform.LocalContext.current.zmby.library
     val servers by androidx.compose.ui.platform.LocalContext.current.zmby.registry.lineup.collectAsState()
     val stack = remember { mutableStateListOf(NavEntry(0, if (servers.isEmpty()) Route.AddServer else Route.Home)) }
@@ -105,6 +106,15 @@ private fun App(activity: android.app.Activity) {
                 stack.add(NavEntry(nextId++, route))
             }
         }
+    }
+    androidx.compose.runtime.DisposableEffect(activity) {
+        activity.zmby.remote.attach(activity) {
+            if (library.servers.value.isNotEmpty()) {
+                homeTab = 0
+                nav.replaceAll(Route.Home)
+            }
+        }
+        onDispose { activity.zmby.remote.detach(activity) }
     }
     BackHandler(enabled = stack.size > 1) { nav.back() }
     val entry = stack.last()

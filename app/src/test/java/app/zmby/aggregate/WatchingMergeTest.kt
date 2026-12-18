@@ -25,6 +25,24 @@ class WatchingMergeTest {
             runTimeTicks = msToTicks(50 * 60_000L), premiereDate = premiere, providerIds = tmdb?.let { mapOf("Tmdb" to it) }.orEmpty(),
             userData = UserItemData(playbackPositionTicks = msToTicks(positionMin * 60_000), played = done, lastPlayedDate = played))
 
+    @Test fun discProgressDoesNotResumeOnASingleOrRepeatCoveredEpisodes() {
+        val disc = ep("a", "s", 1, positionMin = 10).copy(indexNumberEnd = 4)
+        val a = WatchSource("a", 0, resume = listOf(disc), series = mapOf("s" to series("s", "10")),
+            episodes = mapOf("s" to listOf(disc, ep("a", "s", 5).copy(indexNumberEnd = 8))))
+        val b = WatchSource("b", 1, nextUp = listOf(ep("b", "s", 1)), series = mapOf("s" to series("s", "10")),
+            episodes = mapOf("s" to (1..4).map { ep("b", "s", it) }))
+        val resume = WatchingMerge.merge(listOf(a, b), now = now).single()
+        assertEquals("1–4", resume.slot?.numbers)
+        assertTrue(resume.alternates.isEmpty())
+        val finished = disc.copy(userData = UserItemData(played = true))
+        val done = a.copy(resume = emptyList(), played = listOf(finished),
+            episodes = mapOf("s" to listOf(finished, ep("a", "s", 5).copy(indexNumberEnd = 8))))
+        val next = WatchingMerge.merge(listOf(done, b), now = now).single()
+        assertEquals(Slot(1, 5, 8), next.slot)
+        assertEquals(8, next.bar?.total)
+        assertEquals(4, next.bar?.watched)
+    }
+
     @Test fun `two servers stopped at different episodes of one show give one card at the newer`() {
         val a = WatchSource("a", 0, resume = listOf(ep("a", "ls", 3, played = "2026-10-20T10:00:00Z", positionMin = 10)),
             series = mapOf("ls" to series("ls", "202750")))

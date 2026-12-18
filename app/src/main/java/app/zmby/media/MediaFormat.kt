@@ -268,8 +268,9 @@ fun remainingLabel(item: BaseItemDto): String? {
 }
 
 fun episodeCode(item: BaseItemDto): String? {
+    item.seriesDisc?.let { return it.code }
     val s = item.parentIndexNumber
-    val e = item.indexNumber
+    val e = item.episodeNumbers
     return if (s != null && e != null) "S$s E$e" else null
 }
 

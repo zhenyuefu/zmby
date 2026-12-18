@@ -43,8 +43,8 @@ class BackupRepository(private val app: ZmbyApp) : RemoteBackups {
         return BackupContent(app.registry.all.map { status ->
             val (home,search) = app.library.backupSwitches(status.id)
             val caps = app.capsStore.get(status.session.capsKey)
-            BackupServer(status.config, home, search, caps.relay.name, caps.pinyinOverride.name, SourceFeature.entries.filter { !it.ordered }.associate { it.key to app.sources.enabled(it,status.id) },
-                sourceOrder = orders.mapNotNull { (f, order) -> order[status.id]?.let { f.key to it + 1 } }.toMap())
+            BackupServer(status.config, home, search, caps.pinyinOverride.name, SourceFeature.entries.filter { !it.ordered }.associate { it.key to app.sources.enabled(it,status.id) },
+                streamProfile = caps.streamProfile, sourceOrder = orders.mapNotNull { (f, order) -> order[status.id]?.let { f.key to it + 1 } }.toMap())
         }, app.settings.backupValues(), providers = app.sources.providers().map { BackupProvider(it.provider.key,it.enabled,it.order) }, sortedFeatures = sorted.map { it.key },
             metadataCatalogs = metadata.withIndex().filter { it.value.catalog }.map { (i, m) -> BackupProvider(m.key, m.enabled, if (SourceFeature.Metadata in sorted) i + 1 else 0) })
     }
@@ -117,7 +117,7 @@ class BackupRepository(private val app: ZmbyApp) : RemoteBackups {
                 app.sources.restore(row.incoming.sources.mapNotNull { (key,enabled) ->
                     SourceFeature.entries.firstOrNull { it.key == key && !it.ordered }?.let { DataSourceRow(key,config.id,enabled,(row.incoming.sourceOrder[key] ?: 0).coerceIn(0,10000)) }
                 })
-                app.capsStore.update(config.session().capsKey) { it.copy(relay = Override.valueOf(row.incoming.relay), pinyinOverride = Override.valueOf(row.incoming.pinyin)) }
+                app.capsStore.update(config.session().capsKey) { it.copy(streamProfile = row.incoming.streamProfile, pinyinOverride = Override.valueOf(row.incoming.pinyin)) }
             }
             // Features sorted by hand in the backup; a server without a place there goes last (ord 0).
             if (content.options.serverSettings) {

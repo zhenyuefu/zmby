@@ -66,13 +66,14 @@ class RemoteScreenInputTest {
         controller.pause().stop().destroy()
     }
 
-    private fun show(content: @Composable () -> Unit) {
+    private fun show(content: @Composable () -> Unit): ComposeView {
         scope.launch { recomposer.runRecomposeAndApplyChanges() }
         val view = ComposeView(activity)
         view.setParentCompositionContext(recomposer)
         activity.setContentView(view)
         view.setContent { ZmbyTheme { content() } }
         frame()
+        return view
     }
 
     // Apply input-driven state changes and lay out the updated controls before the next key.
@@ -116,6 +117,35 @@ class RemoteScreenInputTest {
         assertEquals(listOf(other), plays)
     }
 
+    @Test fun upThenConfirmOpensSearchEditorAndDoneSubmits() {
+        var query by mutableStateOf("")
+        var submitted: String? = null
+        val keyA = FocusRequester()
+        val candidates = FocusRequester()
+        val view = show {
+            SearchAside(query, KeyMode.Pinyin, onQueryChange = { query = it }, onKey = { query += it },
+                onSpace = {}, onDelete = {}, onClear = {}, onMode = {}, onSearch = { submitted = query },
+                keyA = keyA, candidates = emptyList(), candidateEntry = candidates, onPick = {})
+        }
+        assertTrue(keyA.requestFocus())
+        tap(KEYCODE_DPAD_UP, 100)
+        val host = view.getChildAt(0)
+        assertFalse(host.onCheckIsTextEditor())
+        tap(KEYCODE_DPAD_CENTER, 300)
+        val info = android.view.inputmethod.EditorInfo()
+        val connection = requireNotNull(host.onCreateInputConnection(info))
+        connection.commitText("电影", 1)
+        frame()
+        assertEquals("电影", query)
+        connection.performEditorAction(android.view.inputmethod.EditorInfo.IME_ACTION_DONE)
+        frame()
+        assertEquals(query, submitted)
+        assertFalse(host.onCheckIsTextEditor())
+        tap(KEYCODE_DPAD_DOWN, 500)
+        tap(KEYCODE_DPAD_CENTER, 700)
+        assertEquals(3, query.length)
+    }
+
     @Test fun keyboardConfirmAndBackEachActOnceAndEmptyBackLeavesSearch() {
         var exits = 0
         var query by mutableStateOf("")
@@ -123,7 +153,7 @@ class RemoteScreenInputTest {
         val candidates = FocusRequester()
         show {
             BackHandler { exits++ }
-            SearchAside(query, KeyMode.Pinyin, onKey = { query += it }, onSpace = {},
+            SearchAside(query, KeyMode.Pinyin, onQueryChange = { query = it }, onKey = { query += it }, onSpace = {},
                 onDelete = { query = query.dropLast(1) }, onClear = {}, onMode = {}, onSearch = {},
                 keyA = keyA, candidates = emptyList(), candidateEntry = candidates, onPick = {})
         }
@@ -151,7 +181,7 @@ class RemoteScreenInputTest {
         var deletes = 0
         show {
             BackHandler { exits++ }
-            SearchAside("a", KeyMode.Pinyin, onKey = {}, onSpace = {}, onDelete = { deletes++ },
+            SearchAside("a", KeyMode.Pinyin, onQueryChange = {}, onKey = {}, onSpace = {}, onDelete = { deletes++ },
                 onClear = {}, onMode = {}, onSearch = {}, keyA = keyboard,
                 candidates = listOf(Candidate("候选影片", null)), candidateEntry = candidate, onPick = {})
         }

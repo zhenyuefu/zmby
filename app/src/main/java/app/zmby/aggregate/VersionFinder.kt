@@ -1,6 +1,8 @@
 package app.zmby.aggregate
 
 import app.zmby.emby.BaseItemDto
+import app.zmby.emby.discEntries
+import app.zmby.emby.sourcesForDisc
 import app.zmby.emby.ItemsResult
 import app.zmby.emby.MediaSourceInfo
 import kotlinx.coroutines.CancellationException
@@ -50,7 +52,7 @@ class VersionFinder(private val source: VersionSource, private val fanOut: FanOu
 
     private fun key(ref: BaseItemDto, series: BaseItemDto? = null): Any = listOf("versions-resolved", identity(ref), series?.let(::identity))
     private fun identity(ref: BaseItemDto): Any = listOf(ref.id, ref.type, ref.name, ref.productionYear, ref.providerIds,
-        ref.path, ref.parentIndexNumber, ref.indexNumber)
+        ref.path, ref.parentIndexNumber, ref.indexNumber, ref.rangeEnd, ref.seriesDisc?.key)
 
     fun invalidate(servers: List<String>, ref: BaseItemDto, series: BaseItemDto? = null) {
         fanOut.invalidate(key(ref, series), servers, PERSIST)
@@ -87,7 +89,12 @@ class VersionFinder(private val source: VersionSource, private val fanOut: FanOu
         var start = 0
         while (true) {
             val page = fanOut.episodePage(server, series.id, season.id, start, EPISODE_PAGE) { source.episodePage(server, series.id, season.id, start, EPISODE_PAGE) }
-            page.items.firstOrNull { it.indexNumber == ref.indexNumber && (it.parentIndexNumber == null || it.parentIndexNumber == ref.parentIndexNumber) }?.let { ep ->
+            page.items.asSequence().map { if (it.parentIndexNumber == null) it.copy(parentIndexNumber = season.indexNumber) else it }
+                .flatMap { it.discEntries() }.firstOrNull {
+                    if (ref.seriesDisc != null) it.seriesDisc == ref.seriesDisc
+                    else it.seriesDisc == null && it.indexNumber == ref.indexNumber && it.rangeEnd == ref.rangeEnd &&
+                        it.parentIndexNumber == ref.parentIndexNumber
+                }?.let { ep ->
                 val withSeason = if (ep.parentIndexNumber == null) ep.copy(parentIndexNumber = ref.parentIndexNumber) else ep
                 val j = Match.compareEpisode(ref, refSeries, withSeason, series)
                 if (j.level == PairLevel.None) return ServerVersions.NotFound(server, j.reason)
@@ -129,7 +136,7 @@ class VersionFinder(private val source: VersionSource, private val fanOut: FanOu
         catch (e: CancellationException) { throw e }
         catch (e: app.zmby.data.ResourcesLoading) { throw e }
         catch (e: Exception) { item.mediaSources.filterNot { it.loadingResource }.ifEmpty { throw e } }
-        return ServerVersions.Found(server, item, sources, verdict)
+        return ServerVersions.Found(server, item, item.sourcesForDisc(sources), verdict)
     }
 
     private suspend fun <T> optional(call: suspend () -> T): T? = try { call() }

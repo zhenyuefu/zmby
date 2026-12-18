@@ -63,11 +63,19 @@ adb -s emulator-5580 reverse tcp:9529 tcp:9529
 
 mock 加 `--many-tracks` 可让「沙丘：第二部」的 REMUX 版本提供 25 条音轨与 60 条字幕，用于验证卡内滚动。
 
+mock 加 `--tv-discs` 后可搜索「灯塔来信」。两季各有两张 ISO，只有 `s1 disk1` 等盘号，没有集号。检查切季后盘号从 1 开始、选第 2 季第 2 盘请求 `light-s2-d2-v` 并启用蓝光导航。
+
+同一选项还可搜索「北岸潮汐」，包含第 1–4 集、第 5–8 集两张 ISO 和独立的第 1 集 MKV。核对电视、快速选集和手机端均可区分三项。检查多集 ISO 的默认导航、版本卡手选正片，以及单集 MKV 的正常起播。mock 只提供元数据与播放接口，不含真实镜像。
+
 mock 加 `--segments` 给「漫长的季节」各集加片头片尾标记，并让「奥本海默」有三个时长不同的版本（院线 180 分、加长 200 分、IMAX 190 分），各带自己的标记：前两个把章节列在版本上，IMAX 只在以 `ItemId` 取到的自身条目上，用于验证按播放版本取 Emby 标记。
 
 宿主机代理或 VPN 拦截模拟器访问 `10.0.2.2` 时，可改走 adb 反向端口：`adb reverse tcp:8096 tcp:8096`，在服务器管理里给 mock 服务器添加线路 `127.0.0.1:8096`，并用 `adb shell setprop debug.zmby.fake_zidoo_base http://127.0.0.1:8096` 让假播放器回报状态。
 
 mock 还支持 `--pinyin`、`--redirect`、`--sign-ttl`、`--require-ua`、`--video`、`--suggestions`（主推区建议接口的有无）和 `--trailer <MP4>`（假的 IMDb 预告片接口，调试构建用 `adb shell setprop debug.zmby.imdb_base http://10.0.2.2:8096/_mock/imdb` 指向它；测试视频请自行生成，例如 ffmpeg 的 `testsrc2`），`--trailer-hls <目录>`（烂番茄备选预告片的 HLS，用 ffmpeg 从测试 MP4 切出）、服务器本地预告片，另有虚构评分的 Wikidata 与烂番茄页面（`debug.zmby.wikidata_base http://10.0.2.2:8096/_mock/wikidata`、`debug.zmby.rt_base http://10.0.2.2:8096/_mock/rt/`），并提供相似作品、建议、电影推荐与一个只接受假令牌的最小 TMDB（调试构建用 `adb shell setprop debug.zmby.tmdb_base http://10.0.2.2:8096/_mock/tmdb/3/` 指向它）；用 `python3 -I tools/mock_emby.py --help` 查看参数。真实播放测试请使用你有权分发的测试视频，仓库不附带影片。
+
+### 验证播放网络优化
+
+运行 `./gradlew :app:testDebugUnitTest --tests "*PlaybackNetworkTest"` 检查自动选择、切换线路、首次 302 复用、起播请求计数、限频隔离、并发顺序、文件变化、短包续传和字幕缓存。使用自制视频时，mock 的文件响应提供强 ETag 并检查 If-Range，可用 `--redirect --sign-ttl 60 --throttle-kbps 1024` 模拟跳转及每连接限速。选择明显大于预读窗口的文件，分别检查第一次取流、连续播放和跳转后的请求。转发日志中 `parallel range read` 表示准备分片，`range handoff` 表示首个预读分片校验通过且切换成功，`range late` 表示保留原连接，`range workers` 记录并发调整，`single stream buffer` 表示单连接缓冲。对照同站 302 和跨站 302 时分别检查最终响应与 If-Range 请求数。请人工检查日志脱敏。假播放器不会解码，也无法测量真实首帧和卡顿。
 
 ### 性能走查与请求计数
 
