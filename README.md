@@ -7,7 +7,7 @@
 <p align="center"><strong>聚合 Emby 片库，用芝杜系统播放器播放。</strong></p>
 
 <p align="center">Android TV · 多服务器聚合 · Zidoo 原生播放</p>
-<p align="center"><a href="https://github.com/zhenyuefu/zmby/releases/tag/v1.2.0">下载 1.2.0</a> · <a href="#快速开始">快速开始</a> · <a href="docs/USAGE.md">使用指南</a> · <a href="docs/DEVELOPMENT.md">开发指南</a></p>
+<p align="center"><a href="https://github.com/zhenyuefu/zmby/releases/tag/v1.2.1">下载 1.2.1</a> · <a href="#快速开始">快速开始</a> · <a href="docs/USAGE.md">使用指南</a> · <a href="docs/DEVELOPMENT.md">开发指南</a></p>
 
 ![zmby 首页：真实媒体库与 TMDB 影视资料](docs/images/home.jpg)
 
@@ -18,12 +18,13 @@ zmby 是面向芝杜（Zidoo）的 Android TV Emby 客户端。把多台服务�
 - **多服聚合**：统一浏览、搜索和比较不同服务器的片源，也可切到单台媒体库。
 - **芝杜原生播放**：选择版本、音轨和字幕，使用设备的解码、HDR 与音频直通能力。
 - **连续追剧**：继续观看、自动连播，下一集延续版本与语言选择。
-- **电视剧原盘**（源码版）支持按季选「第 1 盘」「第 2 盘」（如 `S1 Disk1.iso`），也可按「第 1–4 集」选盘。默认尝试打开芝杜蓝光导航。见[Emby 命名与播放说明](docs/USAGE.md#电视剧原盘)。
+- **电视剧原盘**（源码版）支持按季选「第 1 盘」「第 2 盘」（如 `S1 Disk1.iso`），已知覆盖范围时，原盘会出现在每一集的版本列表中。支持部分蓝光 ISO 逐集直达，也可选择整盘蓝光导航。见[Emby 命名与播放说明](docs/USAGE.md#电视剧原盘)。
+- **WebDAV 映射**（源码版）按服务器将 Emby 目录映射到 NAS。命中的视频直接从 WebDAV 分段读取，媒体库仍由 Emby 管理。见[WebDAV 设置](docs/USAGE.md#用-webdav-直接读取-nas-文件)。
 - **弹幕与跳过**：浮层弹幕或 ASS 第二路字幕、片头片尾标记、下集预取。
 - **影视资料**：TMDB / Bangumi 简介、演员、季集目录与榜单。
 - **预告片**：主推区与详情页在背景自动播放预告片，依次取 IMDb、烂番茄与媒体服务器上存放的预告片（默认静音，可在设置 › 首页关闭或开启声音）；详情页的预告片按钮可全屏有声观看，关闭自动播放后仍可用。
 - **多方评分**：详情页显示 IMDb、烂番茄与爆米花评分（经 Wikidata 定位，可在设置 › 影视资料关闭）。
-- **手机遥控**（源码版）：在「设置 → 网络」扫码，手机上搜索、选集、比较版本、选音轨与字幕，确认后在电视播放。支持设置弹幕、片头片尾及可用的播放控制。见[手机遥控与选片](docs/USAGE.md#手机遥控与选片)。
+- **手机设置与遥控**（源码版）在「设置 → 网络 → 手机连接」扫码一次，可在手机切换遥控、选片和设置。可管理服务器、线路、WebDAV 映射和应用偏好，搜索、选集、比较版本、选音轨与字幕后在电视播放。支持设置弹幕、片头片尾及可用的播放控制。见[手机遥控与选片](docs/USAGE.md#手机遥控与选片)。
 - **电视操作**：遥控器焦点、快速选集，手机扫码添加服务器和填写 API 配置。
 - **代理服务器**：可以指定一个 HTTP 或 SOCKS5 代理，只有选中的服务器线路和外部 API（TMDB、Bangumi、弹幕、IMDb、烂番茄、片段标记）走代理。走代理的线路由本机转发给播放器（设置 › 网络；尚未在真机上验证）。
 
@@ -49,8 +50,8 @@ zmby 是面向芝杜（Zidoo）的 Android TV Emby 客户端。把多台服务�
 ## 快速开始
 
 1. 从 [GitHub Releases](https://github.com/zhenyuefu/zmby/releases/latest) 下载 APK，安装到芝杜设备。
-2. 打开「服务器 → 扫码导入」，用手机填写服务器信息；也支持 AFuseKt 的 `media_server_export.json`。
-3. 在「设置 → 影视资料」扫码填写自己的 TMDB 读取访问令牌，开启资料与榜单。
+2. 打开「服务器 → 手机添加」，用手机填写服务器信息；也支持 AFuseKt 的 `media_server_export.json`。
+3. 在同一手机页面的「设置 → 影视资料」填写自己的 TMDB 读取访问令牌，开启资料与榜单。
 4. 浏览或搜索影片，在详情页选择服务器版本、音轨和字幕，确认播放。
 
 | 想做什么 | 在哪里设置 |

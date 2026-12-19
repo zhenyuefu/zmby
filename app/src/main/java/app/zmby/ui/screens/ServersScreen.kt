@@ -93,7 +93,7 @@ fun ServersScreen(nav: Nav) {
                 Text(servers.size.toString(), fontSize = 48.sp, fontWeight = FontWeight.Bold, color = Z.textTertiary)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                GlassButton("扫码导入", { nav.go(Route.Import) }, glyph = Glyph.Qr, height = 64.dp, horizontalPadding = 30.dp, fontSize = 21)
+                GlassButton("手机添加", { nav.go(Route.Import) }, glyph = Glyph.Qr, height = 64.dp, horizontalPadding = 30.dp, fontSize = 21)
                 GlassButton("添加服务器", { nav.go(Route.AddServer) }, glyph = Glyph.Plus, height = 64.dp, horizontalPadding = 30.dp, fontSize = 21)
                 GlassButton("备份与恢复", { nav.go(Route.Backup) }, height = 64.dp, horizontalPadding = 30.dp, fontSize = 21)
                 GlassButton("全部测速", { scope.launch { library.measure() } }, height = 64.dp, horizontalPadding = 30.dp, fontSize = 21)
@@ -346,6 +346,7 @@ private fun OptionsCard(s: ServerStatus, onRemoved: () -> Unit) {
             library.setStreamProfile(s.id, StreamProfile.entries[i])
             caps = library.capsOf(s.id)
         }, sub = hint)
+        WebDavSetting(s.id)
         ChoiceSetting("优先级 ${s.order + 1}", listOf("上移", "下移"), -1, { i -> registry.move(s.id, if (i == 0) -1 else 1) })
         if (s.health == Health.Off && s.coolingUntil > System.currentTimeMillis()) {
             ValueSetting("连续失败，暂时跳过", "立即重试", onClick = { registry.retry(s.id) })

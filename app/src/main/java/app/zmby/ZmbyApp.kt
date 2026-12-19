@@ -114,6 +114,7 @@ class ZmbyApp : Application(), ImageLoaderFactory {
     /** Local-STRM sessions (external subtitles on com.zidoo.player). */
     lateinit var localStrm: LocalStrmPreparer
         private set
+    val webDav by lazy { app.zmby.data.WebDavStore(this) }
     lateinit var registry: ServerRegistry
         private set
     lateinit var library: Library
@@ -298,6 +299,9 @@ class ZmbyApp : Application(), ImageLoaderFactory {
             .build()
         zidooStatus = ZidooStatusApi(local)
         registry = ServerRegistry(PrefsRegistryStore(this), persist = Disk::write)
+        appScope.launch(Dispatchers.IO) {
+            registry.lineup.collect { servers -> webDav.retain(servers.map { it.id }.toSet()) }
+        }
         // Before the first request; later changes are applied as they come.
         proxyRoutes.update(proxyPlan(registry.lineup.value))
         ZLog.secret(settings.proxyPassword.value.takeIf { it.isNotEmpty() })
@@ -351,6 +355,7 @@ class ZmbyApp : Application(), ImageLoaderFactory {
         playbackArtwork = app.zmby.playback.PlaybackArtworkResolver(catalog::cached,
             { server, id -> store.detail(server, id)?.item }, { library.backdrop(it) }, { library.logo(it) }, artworkServer::cached)
         preparer = PlaybackPreparer(emby, StreamProbe(http, emby.clientInfo.userAgent), capsStore, relay, localStrm,
+            webDav = webDav::read,
             artwork = { session, item -> playbackArtwork.resolve(session.id, item) }, proxied = proxyRoutes::proxies,
             line = { session -> registry.get(session.id)?.takeIf { it.session == session }?.let { it.config.lineId to it.latencyMs } })
         // Server answers also kept in Room for their freshness (统一数据层 ①③), per server login.

@@ -82,7 +82,7 @@ import kotlinx.coroutines.withContext
 private enum class Category(val label: String, val glyph: Glyph, val value: String) {
     Playback("播放", Glyph.Play, "Zidoo"), Metadata("影视资料", Glyph.Film, "TMDB · Bangumi"),
     Home("首页", Glyph.Home, "主推 · 媒体库"), Servers("服务器与来源", Glyph.Servers, "连接 · 聚合"),
-    Network("网络", Glyph.Globe, "手机遥控 · 代理服务器"), Cache("缓存", Glyph.Stack, "资料 · 图片"), About("关于", Glyph.Info, "zmby")
+    Network("网络", Glyph.Globe, "手机连接 · 代理服务器"), Cache("缓存", Glyph.Stack, "资料 · 图片"), About("关于", Glyph.Info, "zmby")
 }
 
 /** Settings.dc.html: categories on the left (moving onto one shows it), grouped rows on the right. */

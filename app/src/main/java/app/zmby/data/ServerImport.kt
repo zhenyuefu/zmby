@@ -151,10 +151,25 @@ class ImportSession(
         return port
     }
 
+    // The phone controller already authenticates these requests. Do not publish a second LAN route.
+    private var paired = false
+    internal fun attachPaired() {
+        check(!active)
+        paired = true
+        active = true
+    }
+
+    internal fun pairedRequest(ex: HttpExchange) {
+        if (!paired || !active || ex.request.method != "POST") return ex.sendText(403, "")
+        touch()
+        serve(ex, ex.request.path.removePrefix("/manage"))
+    }
+
     fun close() {
         active = false
         importJob?.cancel()
         answer?.complete(false)
+        if (paired) return
         lan.unroutePrefix(PREFIX)
         lan.importLanding = null
         ZLog.i(TAG, "import page closed")
@@ -190,6 +205,10 @@ class ImportSession(
                 return
             }
         }
+        serve(ex, suffix)
+    }
+
+    private fun serve(ex: HttpExchange, suffix: String) {
         when (suffix) {
             "" -> handle(ex)
             "/ping" -> ping(ex)

@@ -544,6 +544,10 @@ class Library(
      */
     private val sourcesCache = app.zmby.net.RequestCache<List<Any?>, List<MediaSourceInfo>>(64, { if (it.isEmpty()) 0L else SOURCES_TTL_MS })
 
+    fun invalidateSources(servers: List<String>) {
+        sourcesCache.invalidateWhere { it.first() in servers }
+    }
+
     override suspend fun sources(server: String, itemId: String): List<MediaSourceInfo> =
         displaySources(server, itemId, emptyList())
 

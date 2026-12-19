@@ -1,5 +1,7 @@
 package app.zmby.ui.screens
 
+import app.zmby.media.discEpisodes
+
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.mutableIntStateOf
 import app.zmby.data.SourceFeature
@@ -143,7 +145,8 @@ data class Version(val server: ServerStatus, val item: BaseItemDto, val source: 
 
 internal fun sourceNumberNote(v: Version): String? {
     val ep = v.canonicalEpisode ?: return null
-    if (v.item.parentIndexNumber == ep.season && v.item.indexNumber == ep.number) return null
+    if (v.item.parentIndexNumber == ep.season && (v.item.indexNumber == ep.number ||
+            ep.number?.let { v.item.discEpisodes?.contains(it) } == true)) return null
     val target = ep.number?.let { "第 ${ep.season} 季第 $it 集" } ?: ep.title
     val source = v.item.indexNumber?.let { e -> v.item.parentIndexNumber?.let { "第 $it 季第 $e 集" } ?: "第 $e 集" } ?: "编号缺失"
     return "片源：$source · 目录：$target"
@@ -199,7 +202,8 @@ class VersionsState(
     fun alternatesTo(chosen: Version?): List<app.zmby.playback.Alternate> {
         val first = chosen ?: default
         if (first?.item?.seriesDisc != null) return emptyList()
-        return ordered.filter { first == null || it.key != first.key }
+        return ordered.filter { first == null || it.key != first.key && it.item.rangeEnd == first.item.rangeEnd &&
+            (first.item.rangeEnd == null || it.item.indexNumber == first.item.indexNumber) }
             .take(MAX_ALTERNATES)
             .map { app.zmby.playback.Alternate(it.server.id, it.item, it.source.id, "${it.server.name} · ${versionTitle(it.source)}") }
     }
@@ -253,10 +257,14 @@ internal fun versionCards(
     results: Map<String, ServerVersions>,
     /** Last visit's cards: shown until this lookup answers, and kept when it fails (the page is not cleared). */
     cached: Map<String, ServerVersions.Found> = emptyMap(),
+    extraDiscs: List<BaseItemDto> = emptyList(),
 ): Pair<List<VersionGroup>, List<String>> {
     val groups = mutableListOf<VersionGroup>()
-    if (self != null && item.mediaSources.any { !it.loadingResource }) {
-        groups += VersionGroup(self, uniqueVersions(item.mediaSources.filterNot { it.loadingResource }.sortedWith(versionOrder).map { Version(self, item, it) }), "当前服务器")
+    if (self != null) {
+        val local = (listOf(item) + extraDiscs).flatMap { copy ->
+            copy.mediaSources.filterNot { it.loadingResource }.sortedWith(versionOrder).map { Version(self, copy, it) }
+        }
+        if (local.isNotEmpty()) groups += VersionGroup(self, uniqueVersions(local), "当前服务器")
     }
     val unresponsive = mutableListOf<String>()
     fun card(s: ServerStatus, r: ServerVersions.Found) {
@@ -518,6 +526,7 @@ private fun VersionTile(
     entry: FocusRequester?, onFocus: () -> Unit, onClick: () -> Unit, onMenu: () -> Unit,
 ) {
     val expanded = selected && disc.supportsBluRayMenu()
+    val primary = if (disc == DiscFormat.Iso && v.item.discEpisodes != null) "播放本集" else "播放正片"
     val shape = RoundedCornerShape(18.dp)
     val frame = if (expanded) Modifier
         .alpha(if (mark.belowResolution) 0.58f else 1f)
@@ -537,10 +546,10 @@ private fun VersionTile(
                 tile = !expanded, selected = selected && !expanded, selectedRing = true, showCheck = false,
                 dimmed = !expanded && mark.belowResolution, radius = if (expanded) 9.dp else 18.dp,
                 padding = if (expanded) PaddingValues(0.dp) else PaddingValues(horizontal = 18.dp, vertical = 14.dp),
-                label = if (expanded) "$versionLabel 播放正片" else versionLabel,
+                label = if (expanded) "$versionLabel $primary" else versionLabel,
                 focusKey = "version:${v.key}", onFocus = onFocus,
             ) {
-                if (expanded) DiscActionLabel(Glyph.Play, "播放正片")
+                if (expanded) DiscActionLabel(Glyph.Play, primary)
                 else VersionMetadata(v, mark, disc, isDefault, Modifier.weight(1f))
             }
             if (expanded) {

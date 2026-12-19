@@ -47,6 +47,21 @@ class VersionProgressTest {
         Version(server(server, 0), BaseItemDto(id = item, name = "沙丘2", type = "Movie", runTimeTicks = runtime,
             userData = UserItemData(playbackPositionTicks = msToTicks(minutes * 60_000), played = played, lastPlayedDate = at)), MediaSourceInfo(source))
 
+    @Test fun discAndEpisodeNeverExchangeResumeOrFallback() {
+        val a = version("a", "single", minutes = 12)
+        val b = version("b", "disc", played = true, at = "2026-11-04T20:00:00Z")
+        val single = a.copy(item = a.item.copy(type = "Episode", indexNumber = 9))
+        val disc = b.copy(item = b.item.copy(type = "Episode", indexNumber = 8, indexNumberEnd = 13))
+        val ordered = listOf(single, disc)
+        val groups = ordered.map { app.zmby.ui.screens.VersionGroup(it.server, listOf(it), "") }
+        val state = VersionsState(groups, 0, single, ordered = ordered)
+        val merged = app.zmby.ui.screens.sharedVersionProgress(state, emptyList(), emptyMap(), mapOf("a" to 0, "b" to 1), null, 90)
+        assertEquals(single.item.resumeMs, merged.of(single).item.resumeMs)
+        assertEquals(true, merged.of(disc).item.userData?.played)
+        assertEquals(0, state.alternatesTo(single).size)
+        assertEquals(0, state.alternatesTo(disc).size)
+    }
+
     @Test fun previewOnlyChangesTheSummaryUntilAVersionIsPicked() {
         val selected = version("a", "film", "same-source-id")
         val preview = version("b", "film", "same-source-id")

@@ -17,6 +17,8 @@ import app.zmby.catalog.seriesDirectory
 import app.zmby.data.ServerItem
 import app.zmby.data.SourceRules
 import app.zmby.media.episodeName
+import app.zmby.media.discEpisodes
+import app.zmby.media.serverEpisodeSlots
 import app.zmby.data.withPlaybackProgress
 import app.zmby.emby.BaseItemDto
 import app.zmby.emby.discEntries
@@ -117,7 +119,7 @@ internal data class SeriesShape(
             // ranges, including standalone episodes, without allocating one slot per number.
             val discCount = rows.count { it.item.seriesDisc != null }
             val ordinary = if (discCount == 0) rows else rows.filter { it.item.seriesDisc == null }
-            val coverage = if (page == null && ordinary.any { it.item.rangeEnd != null }) coveredCount(ordinary) else null
+            val coverage = if (page == null && ordinary.any { it.item.rangeEnd != null || it.resources.any { r -> r.item.discEpisodes != null } }) coveredCount(ordinary) else null
             val seasons = if (coverage == null) d.seasons else d.seasons.map {
                 if (it.number == d.season) it.copy(episodes = coverage) else it
             }
@@ -201,6 +203,7 @@ internal class SeriesPipeline(
     // Resources are found by external IDs and titles, which needs no catalogue connection.
     private val resourceWork = combine(catalogWork, lookup) { c, l -> c ?: l }.stateIn(scope, SharingStarted.Eagerly, catalogWork.value ?: lookup.value)
     private val serverSeasons = MutableStateFlow<List<BaseItemDto>>(emptyList())
+    val serverLoading = MutableStateFlow(false)
     private val serverEpisodes = MutableStateFlow<List<BaseItemDto>>(emptyList())
     private val anchor = MutableStateFlow<BaseItemDto?>(null)
     private val episodeError = MutableStateFlow<String?>(null)
@@ -263,8 +266,7 @@ internal class SeriesPipeline(
                 }
                 EpisodeRow(disc.key, copies.first().item, source.landscapeImage(copies.first()), resources = copies)
             }
-        val ordinary = if (work != null) episodeGroups(catalogEpisodes.orEmpty(), mapped).map { (ep, resources) ->
-            val range = resources.firstOrNull()?.item?.takeIf { it.rangeEnd != null }
+        val ordinary = if (work != null) episodeGroups(catalogEpisodes.orEmpty(), mapped).map { (ep, resources, range) ->
             val key = catalogSlot(ep, range)
             if (range != null) {
                 val user = app.zmby.aggregate.WatchingMerge.latestPlayback(resources, watchOrder)
@@ -272,20 +274,26 @@ internal class SeriesPipeline(
                     source.landscapeImage(resources.first()) ?: ep.image, ep, resources)
             }
             // 影片信息来源 field by field: the directory's catalogue episode or a server's copy of it.
-            val byServer = resources.groupBy { it.server }
+            val singles = resources.filterNot { it.item.groupedResource }
+            val byServer = singles.groupBy { it.server }
             val fields = EpisodeFields.pick(order, work.ref.source, EpisodeFields.Fields(ep.title, ep.overview, ep.image)) { s ->
                 byServer[s]?.first()?.let { r -> EpisodeFields.Fields(episodeName(r.item), r.item.overview, source.landscapeImage(r)) }
             }
-            val item = work.item(ep).copy(name = fields.name ?: ep.title, overview = fields.overview ?: ep.overview, userData = app.zmby.aggregate.WatchingMerge.latestPlayback(resources, watchOrder) ?: resources.firstOrNull()?.item?.userData)
+            val item = work.item(ep).copy(name = fields.name ?: ep.title, overview = fields.overview ?: ep.overview, userData = app.zmby.aggregate.WatchingMerge.latestPlayback(singles, watchOrder) ?: singles.firstOrNull()?.item?.userData)
             EpisodeRow(key, ServerItem("catalog", item).withPlaybackProgress(progress).item.copy(id = key), fields.image ?: ep.image, ep, resources)
         } else {
-            val singles = serverEps.filter { it.seriesDisc == null }
-            val counts = singles.groupingBy { it.parentIndexNumber to it.indexNumber }.eachCount()
-            singles.filter { it.parentIndexNumber == seasonNumber }.map { original ->
-                val ep = ServerItem(server, original).withPlaybackProgress(progress).item
-                val unique = counts[ep.parentIndexNumber to ep.indexNumber] == 1
-                val key = episodeSlot(ep.parentIndexNumber.takeIf { unique }, ep.indexNumber, ep.id)
-                EpisodeRow(key, ep, source.landscapeImage(ServerItem(server, ep)), resources = listOf(ServerItem(server, ep)))
+            val refs = serverEps.filter { it.seriesDisc == null && it.parentIndexNumber == seasonNumber }
+                .map { ServerItem(server, it).withPlaybackProgress(progress) }
+            val slots = serverEpisodeSlots(refs)
+            val counts = slots.groupingBy { it.number }.eachCount()
+            slots.map { (number, copies) ->
+                val first = copies.first()
+                val original = first.item
+                val key = episodeSlot(seasonNumber.takeIf { counts[number] == 1 }, number, original.id)
+                val display = if (original.discEpisodes == null) original else original.copy(
+                    indexNumber = number, indexNumberEnd = null, name = null, originalTitle = null, path = null,
+                    overview = null, userData = null, mediaSources = emptyList())
+                EpisodeRow(key, display, source.landscapeImage(first), resources = copies)
             }
         }
         if (discs.isEmpty()) return ordinary
@@ -378,11 +386,13 @@ internal class SeriesPipeline(
             }.distinctUntilChanged().collectLatest { (chosen, _, _) ->
                 if (server == "catalog" || chosen == null) return@collectLatest
                 try {
+                    serverLoading.value = true
                     val listed = source.serverEpisodes(server, seriesId, chosen)
                     serverEpisodes.value = withContext(compute) { listed.flatMap { it.discEntries() } }
                     episodeError.value = null
                     recoverable.update { it - server }
                 } catch (e: CancellationException) { throw e } catch (e: Exception) { transient(server, e) }
+                finally { serverLoading.value = false }
             }
         }
         // The catalogue directory: the chosen season first, then the rest; kept across a retry only when it
@@ -544,23 +554,39 @@ internal object EpisodeFields {
     }
 }
 
-private fun catalogSlot(ep: CatalogEpisode, resource: BaseItemDto?): String =
-    episodeSlot(ep.season, ep.number, ep.id) + (resource?.rangeEnd?.let { ":range:${resource.indexNumber}-$it" } ?: "")
+private fun catalogSlot(ep: CatalogEpisode, resource: BaseItemDto?): String {
+    val slot = episodeSlot(ep.season, ep.number, ep.id)
+    if (resource == null || resource.projectsOnto(ep)) return slot
+    return slot + resource.rangeEnd?.let { ":range:${resource.indexNumber}-$it" }.orEmpty()
+}
 
-/** Keep one row per playable span. Only suppress empty catalogue slots when the numbering agrees.
- * Walk the sorted directory without expanding untrusted IndexNumberEnd values into lists. */
-private fun episodeGroups(catalog: List<CatalogEpisode>, mapped: EpisodeResources): List<Pair<CatalogEpisode, List<ServerItem>>> {
+private fun BaseItemDto.projectsOnto(ep: CatalogEpisode) =
+    parentIndexNumber == ep.season && indexNumber == ep.number && discEpisodes != null
+
+/** Match the first episode as usual. Only project discs when catalogue numbering agrees.
+ * Ordinary combined videos keep their single resumable row, including in a mixed season. */
+private data class EpisodeGroup(val episode: CatalogEpisode, val resources: List<ServerItem>, val range: BaseItemDto? = null)
+
+private fun episodeGroups(catalog: List<CatalogEpisode>, mapped: EpisodeResources): List<EpisodeGroup> {
+    val discs = mutableMapOf<Pair<Int, Int>, MutableList<ServerItem>>()
+    for (ep in catalog) for (ref in mapped.matched[ep.id].orEmpty()) {
+        if (!ref.item.projectsOnto(ep)) continue
+        for (n in requireNotNull(ref.item.discEpisodes)) discs.getOrPut(ep.season to n) { mutableListOf() }.add(ref)
+    }
     val covered = mutableMapOf<Int, Int>()
     return buildList {
         for (ep in catalog) {
-            val refs = mapped.matched[ep.id].orEmpty()
-            if (refs.isEmpty()) {
-                if (ep.number == null || ep.number > (covered[ep.season] ?: -1)) add(ep to emptyList())
-                continue
-            }
+            val refs = mapped.matched[ep.id].orEmpty().filterNot { it.item.projectsOnto(ep) }
+            val images = ep.number?.let { discs[ep.season to it] }.orEmpty()
             val groups = refs.groupBy { ref -> ref.item.rangeEnd?.let { ref.item.indexNumber to it } }
+            if (images.isNotEmpty()) {
+                add(EpisodeGroup(ep, (groups[null].orEmpty().filterNot { it.item.locationType == "Virtual" } + images).distinctBy { it.key }))
+            } else if (refs.isEmpty() && (ep.number == null || ep.number > (covered[ep.season] ?: -1))) {
+                add(EpisodeGroup(ep, emptyList()))
+            }
             for ((span, copies) in groups) {
-                add(ep to copies)
+                if (span == null && images.isNotEmpty()) continue
+                add(EpisodeGroup(ep, copies, copies.first().item.takeIf { span != null }))
                 if (span != null && ep.number == span.first && copies.any {
                         it.item.parentIndexNumber == ep.season && it.item.locationType != "Virtual"
                     }) covered[ep.season] = maxOf(covered[ep.season] ?: -1, span.second)

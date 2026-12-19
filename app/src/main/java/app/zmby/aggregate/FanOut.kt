@@ -65,9 +65,23 @@ class FanOut(
         return digest.joinToString("") { "%02x".format(it) }
     }
 
+    // Queue Room mutations in request order. A refresh must finish dropping the old
+    // answers before the next cache miss can read through to Room.
+    private var lastMutation: kotlinx.coroutines.Job? = null
+    private var generation = 0L
+
+    private fun mutateStore(block: suspend () -> Unit) = synchronized(inFlight) {
+        val previous = lastMutation
+        lastMutation = scope.launch {
+            previous?.join()
+            block()
+        }
+    }
+
     private suspend fun <T> readStored(persist: Persist<T>, share: Any, context: Any?, server: String, maxAgeMs: Long): T? {
         val store = results ?: return null
         val key = storedKey(share, context, server) ?: return null
+        synchronized(inFlight) { lastMutation }?.join()
         val text = try { store.read(persist.kind, key, server, maxAgeMs) } catch (e: CancellationException) { throw e } catch (_: Exception) { null } ?: return null
         return runCatching { json.decodeFromString(persist.serializer, text) }
             .onFailure { app.zmby.log.ZLog.w("FanOut", "stored ${persist.kind} answer unreadable: ${it.message}") }
@@ -79,7 +93,7 @@ class FanOut(
         val key = storedKey(share, context, server) ?: return
         val text = runCatching { json.encodeToString(persist.serializer, value) }
             .onFailure { app.zmby.log.ZLog.w("FanOut", "${persist.kind} answer not stored: ${it.message}") }.getOrNull() ?: return
-        scope.launch { runCatching { store.write(persist.kind, key, server, text) }.onFailure { app.zmby.log.ZLog.w("FanOut", "${persist.kind} store write failed: ${it.message}") } }
+        mutateStore { runCatching { store.write(persist.kind, key, server, text) }.onFailure { app.zmby.log.ZLog.w("FanOut", "${persist.kind} store write failed: ${it.message}") } }
     }
 
     private val permits = Semaphore(maxConcurrent)
@@ -104,15 +118,21 @@ class FanOut(
         @Suppress("UNCHECKED_CAST")
         return steps.get(listOf(share, server, cacheContext(server))) {
             // Memory first; then what an earlier run stored; then the server.
+            val epoch = synchronized(inFlight) { generation }
             val stored = persist?.let { readStored(it, share, null, server, cacheMs) }
-            Step(stored ?: call().also { value -> persist?.let { writeStored(it, share, null, server, value) } }, cacheMs)
+            Step(stored ?: call().also { value ->
+                if (persist != null) synchronized(inFlight) {
+                    if (generation == epoch) writeStored(persist, share, null, server, value)
+                }
+            }, cacheMs)
         }.value as T
     }
 
     /** Drops the [step] answers of [servers] (a manual refresh), also the stored ones. */
-    fun invalidateSteps(servers: List<String>) {
+    fun invalidateSteps(servers: List<String>) = synchronized(inFlight) {
+        generation++
         steps.invalidateWhere { it[1] in servers }
-        results?.let { store -> scope.launch { runCatching { store.dropKinds(STEP_KINDS, servers) } } }
+        results?.let { store -> mutateStore { runCatching { store.dropKinds(STEP_KINDS, servers) } } }
     }
 
     /** A series' seasons on [server], as a shared [step]. */
@@ -134,14 +154,15 @@ class FanOut(
     /** A manual refresh also prevents an older in-flight answer from repopulating this cache. */
     fun invalidate(share: Any, servers: List<String>, persist: Persist<*>? = null, context: (String) -> Any? = { null }) {
         synchronized(inFlight) {
+            generation++
             cache.keys.removeAll { it.query == share && it.server in servers }
             val keys = inFlight.keys.filter { it.query == share && it.server in servers }
             keys.forEach { inFlight.remove(it)?.valid = false }
-        }
-        val store = results ?: return
-        if (persist == null) return
-        scope.launch {
-            for (server in servers) storedKey(share, context(server), server)?.let { runCatching { store.drop(persist.kind, it, listOf(server)) } }
+            val store = results ?: return
+            if (persist == null) return
+            mutateStore {
+                for (server in servers) storedKey(share, context(server), server)?.let { runCatching { store.drop(persist.kind, it, listOf(server)) } }
+            }
         }
     }
 
@@ -162,10 +183,13 @@ class FanOut(
         val key = RequestKey(share, server, timeoutMs, listOf(cacheContext(server), context))
         // Not in memory: an answer an earlier run stored within the same freshness (统一数据层 ③).
         if (persist != null && cacheMs > 0) {
-            val inMemory = synchronized(inFlight) { cache[key]?.takeIf { clock() - it.at in 0 until cacheMs } != null || key in inFlight }
-            if (!inMemory) readStored(persist, share, context, server, cacheMs)?.let { value ->
+            val epoch = synchronized(inFlight) {
+                generation.takeUnless { cache[key]?.takeIf { clock() - it.at in 0 until cacheMs } != null || key in inFlight }
+            }
+            if (epoch != null) readStored(persist, share, context, server, cacheMs)?.let { value ->
                 val ok = Outcome.Ok(server, value, 0)
                 synchronized(inFlight) {
+                    if (epoch != generation) return@let
                     @Suppress("UNCHECKED_CAST")
                     cache[key] = Cached(ok as Outcome.Ok<Any?>, clock())
                     while (cache.size > MAX_CACHED_REQUESTS) cache.remove(cache.keys.first())

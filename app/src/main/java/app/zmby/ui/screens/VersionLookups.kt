@@ -74,6 +74,7 @@ internal class ServerVersionLookup(private val app: ZmbyApp, private val scope: 
         val lookUp: Boolean,
         val cached: Map<String, ServerVersions.Found>,
         val forKey: String?,
+        val extraDiscs: List<BaseItemDto> = emptyList(),
     ) {
         val identity: Any get() = listOf(server, item.id, item.seriesDisc?.key)
     }
@@ -169,7 +170,7 @@ internal class ServerVersionLookup(private val app: ZmbyApp, private val scope: 
         val selfPending = i.item.needsSources()
         val selfResult = found[i.server]
         val item = if (selfPending && selfResult is ServerVersions.Found) i.item.copy(mediaSources = selfResult.sources) else i.item
-        val (groups, othersFailed) = versionCards(self, item, servers.filter { it.id in others }, found, i.cached)
+        val (groups, othersFailed) = versionCards(self, item, servers.filter { it.id in others }, found, i.cached, i.extraDiscs)
         val unresponsive = othersFailed + listOfNotNull(i.server.takeIf { selfPending && selfResult is ServerVersions.Failed })
         val prefs = rankPrefs.copy(
             manual = app.library.pickedVersion(Keys.work(i.server, if (i.item.type == "Episode" && i.series != null) i.series else i.item) + episodeSuffix(i.item)),
@@ -238,7 +239,10 @@ internal class CatalogVersionLookup(private val app: ZmbyApp, private val scope:
         val lookupKey = i.lookupKey
         val targets = if (i.work.ref.kind == "movie") allowed else i.resources.map { it.server }.distinct()
         val contexts = targets.associateWith { server ->
-            listOf(i.resources.filter { it.server == server }.map { it.key }.sorted(),
+            val copies = i.resources.filter { it.server == server }.sortedBy { it.key }
+            listOf(if (i.work.ref.kind == "movie") copies.map { it.key } else copies.map {
+                listOf(it.key, it.item.indexNumber, it.item.rangeEnd, it.item.mediaSources.map { source -> source.id })
+            },
                 i.initial?.takeIf { it.server == server }?.let { listOf(it.key, it.item.providerIds) })
         }
         // For episodes the resource scope is part of state identity: late directory answers must not show

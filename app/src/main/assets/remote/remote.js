@@ -87,12 +87,20 @@ async function poll(connect = false) {
   clearTimeout(timer)
   try {
     if (!token) return offline()
-    status = await api('status')
+    status = await api('status',{seen})
     if (connect) { busy = false; go('remote') }
     else if (screen === 'remote' && !busy) render()
     else if (screen === 'versions') playbackButton()
-    timer = setTimeout(poll, 2000)
-  } catch (_) { /* A failed heartbeat already removed all controls. */ }
+    const dest = status.destination
+    if (dest && dest.id !== seen && status.ready && !busy) {
+      busy = true
+      try {
+        await openSettings(dest)
+        seen = dest.id
+      } finally { busy = false }
+    }
+  } catch (_) { /* Request errors are shown by api(). */ }
+  finally { if (screen !== 'offline') timer = setTimeout(poll, 2000) }
 }
 async function connect() {
   generation++
@@ -128,10 +136,11 @@ window.addEventListener('popstate', () => {
     return
   }
   if (['remote','connecting','offline'].includes(screen)) return
-  if (!busy) back()
+  if (!busy) run('back')
   if (screen !== 'remote') history.pushState({...history.state,picker:true}, '', location.href)
 })
 function back() {
+  if (settingsPages[screen]) return settingsBack()
   const parent = {device:'remote', search:'remote', episodes:'search', versions:origin,
     tracks:'versions', danmu:'versions', marks:'versions', source:'marks'}
   go(parent[screen] || 'remote')
@@ -168,7 +177,7 @@ function remote() {
     '<div class="row">' + (c.seek ? button('control:rewind','↶ 10 秒') : '') +
     (c.pause ? button(c.playing ? 'control:pause' : 'control:resume', c.playing ? '暂停' : '播放') : '') +
     (c.seek ? button('control:forward','10 秒 ↷') : '') + '</div>')
-  return tile('search','搜索资源与选片','') + card +
+  return card +
     '<div class="pad"><i></i>' + key('up','⌃','上') + '<i></i>' + key('left','‹','左') +
     key('ok','确定','确定','ok') + key('right','›','右') + '<i></i>' + key('down','⌄','下') + '</div>' +
     '<div class="row">' + key('back','<b>↶</b>返回','返回') + key('home','<b>⌂</b>首页','首页') +
@@ -295,19 +304,27 @@ function render() {
   if (screen === 'offline') {
     main.innerHTML = '<header><strong class="brand">zmby</strong>未连接</header><section class="empty"><h1>与' +
       tv + '的连接已断开</h1><p>请确认电视已打开 zmby，且手机与电视连接到同一局域网。重连不会补发断线期间的按键。</p>' +
-      button('connect','重新连接','primary') + '<p>在电视「设置 › 网络 › 手机遥控」重新扫码即可，无需先断开。</p></section>'
+      button('connect','重新连接','primary') + '<p>在电视「设置 › 网络 › 手机连接」重新扫码即可，无需先断开。</p></section>'
     return
   }
-  const header = screen === 'remote' ? '<strong class="brand">zmby</strong>' :
-    button('back','‹','back',false,'返回') + '<h1>' + (screen === 'episodes' && discsOnly() ? '选盘' : labels[screen]) + '</h1>'
+  const settingsMode = !!settingsPages[screen]
+  const header = screen === 'remote' || settingsMode ? '<strong class="brand">zmby</strong>' :
+    button('back','‹','back',false,'返回') + '<h1>' + (screen === 'episodes' && discsOnly() ? '选盘' : escape(labels[screen] || settingsLabels[screen])) + '</h1>'
   const pages = {remote,search,episodes:episodeList,versions,tracks,danmu:danmuPanel,marks:marksPanel,source:sourcePanel,
-    device:devicePanel}
+    device:devicePanel,...settingsPages}
   main.innerHTML = '<header>' + header + button('device',tv,'device') + '</header>' +
+    tabs(['遥控','选片','设置'],'nav',settingsPages[screen] ? 2 : ['remote','device'].includes(screen) ? 0 : 1) +
+    (settingsMode && screen !== 'settings' ? '<div class="row subhead">'+button('back','‹','back',false,'返回')+
+      '<h1>'+escape(settingsLabels[screen])+'</h1>'+(screen === 'webDav' ? '<small>'+escape(server.name)+'</small>':'')+'</div>' : '') +
     '<div class="content">' + (['tracks','marks','source','danmu'].includes(screen) ? '<p>' + escape(movie.title) + '</p>' : '') + pages[screen]() + '</div>'
   const pane = main.querySelector('.content')
+  if (settingsMode) pane.classList.add('preferences')
   if (screen === 'remote') pane.replaceWith(...pane.childNodes)
   else {
-    main.append(pane.querySelector('footer'))
+    const controls = pane.querySelector('footer')
+    if (controls) main.append(controls)
+    const active = pane.querySelector('.strip .selected')
+    if (active) active.scrollIntoView({block:'nearest',inline:'nearest'})
     pane.scrollTop = oldScroll
   }
   playbackButton()
@@ -468,6 +485,7 @@ async function act(action, arg) {
       delete danmu.pick
       break
     }
+    default: return settingsAction(action,i)
   }
   render()
 }
@@ -488,7 +506,7 @@ async function run(action) {
 main.addEventListener('click',e => run(e.target.closest('button')?.dataset.action))
 main.addEventListener('submit',e => { e.preventDefault(); run('submit') })
 main.addEventListener('change',e => {
-  if (e.target.tagName === 'SELECT') run('offset:' + e.target.value)
+  if (e.target.tagName === 'SELECT') run((e.target.dataset.key || 'offset') + ':' + e.target.value)
 })
 main.addEventListener('input',e => {
   if (e.target.tagName !== 'INPUT') return

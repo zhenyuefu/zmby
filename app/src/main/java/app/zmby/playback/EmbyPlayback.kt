@@ -1,5 +1,8 @@
 package app.zmby.playback
 
+import app.zmby.data.WebDavMapping
+import app.zmby.emby.PlaybackInfoResponse
+import app.zmby.media.discEpisodes
 import app.zmby.media.DiscFormat
 import app.zmby.media.supportsBluRayMenu
 import app.zmby.media.forDisplayCache
@@ -107,6 +110,7 @@ data class PreparedPlayback(
     val version: MediaSourceInfo? = null,
     val disc: DiscFormat? = null,
     val menu: Boolean = false,
+    val mapped: Boolean = false,
     val relaysRequiredHeaders: Boolean = false,
     val relayFailure: () -> String? = { null },
 )
@@ -134,6 +138,7 @@ class PlaybackPreparer(
     private val artwork: suspend (ServerSession, BaseItemDto) -> PlaybackImages = { _, _ -> PlaybackImages() },
     /** Whether a URL goes through the proxy (设置 › 网络); such a stream plays through [relay]. */
     private val proxied: (String) -> Boolean = { false },
+    private val webDav: (String) -> WebDavMapping? = { null },
     private val line: (ServerSession) -> Pair<String, Long?>? = { null },
 ) {
 
@@ -254,7 +259,7 @@ class PlaybackPreparer(
         /** 弹幕 baked into the subtitle the player shows; only with [SubtitleDelivery.LocalStrm]. */
         danmu: DanmuSubtitle? = null,
         preferredVersion: MediaSourceInfo? = null,
-        // null lets a multi-episode Blu-ray open its own episode selector.
+        requestedEpisode: Int? = null,
         bluRayMenu: Boolean? = null,
     ): PreparedPlayback {
         val startPositionMs = if (item.seriesDisc != null) 0L else WatchThreshold.startPosition(requestedStartMs, item.runtimeMs, watchedPercent)
@@ -263,6 +268,33 @@ class PlaybackPreparer(
         }
         // An immediate OK can arrive before the version panel loads. Ask Emby for that exact image.
         val requestedSource = mediaSourceId ?: item.mediaSources.firstOrNull { !it.loadingResource }?.id?.takeIf { item.seriesDisc != null }
+        val mapping = withContext(Dispatchers.IO) { webDav(session.id)?.takeIf { it.enabled } }
+        val span = item.discEpisodes
+        // Multi-title images never report a single-title play session. Avoid opening one for
+        // a local ISO (some servers try to mount the entire image during IsPlayback=true).
+        val localDisc = span != null && !caps.isMorePlay(session)
+        var mapped: okhttp3.Request? = null
+        suspend fun playbackInfo(): PlaybackInfoResponse {
+            if (mapping != null || localDisc) {
+                val available = item.mediaSources.filterNot { it.loadingResource }
+                val cached = available.takeIf { it.isNotEmpty() && (requestedSource == null || it.any { s -> s.id == requestedSource }) }
+                val data = if (cached != null && cached.all { it.path != null }) PlaybackInfoResponse(cached)
+                    else client.playbackInfo(session, item.id, startPositionMs, requestedSource, isPlayback = false)
+                data.errorCode?.let { throw EmbyException("服务器拒绝播放（$it）") }
+                val sources = data.mediaSources.filterNot { it.loadingResource }
+                val candidate = chooseSource(sources, requestedSource ?: EpisodeContinuation.source(sources, preferredVersion)?.id)
+                val path = candidate.path ?: item.path?.takeIf { sources.size == 1 && item.mediaSources.size <= 1 }
+                if (mapping != null) {
+                    mapped = try { mapping.request(path) }
+                    catch (_: IllegalArgumentException) { throw MappedPlaybackError("WebDAV 文件路径无效") }
+                    if (mapped != null) return PlaybackInfoResponse(listOf(candidate))
+                }
+                if (localDisc && path?.startsWith('/') == true && path.endsWith(".iso", true) && discFormat(candidate) == DiscFormat.Iso) {
+                    return PlaybackInfoResponse(listOf(candidate.copy(directStreamUrl = null)))
+                }
+            }
+            return client.playbackInfo(session, item.id, startPositionMs, requestedSource)
+        }
         // Cached artwork only needs the item. Overlap its disk reads with the authorization round trip.
         val (info, images) = coroutineScope {
             val cached = async(Dispatchers.IO) {
@@ -270,7 +302,7 @@ class PlaybackPreparer(
                 catch (e: kotlinx.coroutines.CancellationException) { throw e }
                 catch (e: Exception) { ZLog.w(TAG, "cached playback artwork unavailable", e); PlaybackImages() }
             }
-            client.playbackInfo(session, item.id, startPositionMs, requestedSource) to cached.await()
+            playbackInfo() to cached.await()
         }
         info.errorCode?.let { throw EmbyException("服务器拒绝播放（$it）") }
         val playable = info.mediaSources.filterNot { it.loadingResource }
@@ -278,14 +310,15 @@ class PlaybackPreparer(
         val source = chooseSource(playable, requestedSource ?: EpisodeContinuation.source(playable, preferredVersion)?.id)
         val runTimeTicks = source.runTimeTicks ?: item.runTimeTicks
         val tracks = TrackPreference.choose(source, picked, audioLanguage, subtitleLanguage, item.originalLanguage ?: images.originalLanguage, preferStyledSubtitles)
-        val endpoint = endpoint(session, item.id, source, info.playSessionId)
+        val dav = mapped
+        val endpoint = if (dav == null) endpoint(session, item.id, source, info.playSessionId) else Endpoint("", null, false)
         val shown = item.mediaSources.firstOrNull { it.id == source.id }
         val declared = discFormat(source) ?: shown?.let(::discFormat)
         var pointer: MorePlayStream? = null
         val policy = lineCaps(session)
         val profile = chooseProfile(policy, source, shown, line(session)?.second)
         val inspectHidden = profile == StreamProfile.Standard || bluRayMenu == true || item.groupedResource || endpoint.media != null
-        var inspected = if (inspectHidden && declared == null && shouldInspect(source, shown, endpoint.media != null)) {
+        var inspected = if (dav == null && inspectHidden && declared == null && shouldInspect(source, shown, endpoint.media != null)) {
             inspect(session, item.id, source.id) {
                 inspectEndpoint(session, endpoint) { pointer = it }
             }
@@ -309,6 +342,7 @@ class PlaybackPreparer(
         val disc = declared ?: pointer?.let { app.zmby.media.discPathFormat(it.url.encodedPath) } ?: inspected?.format
             ?: item.seriesDisc?.let { app.zmby.media.discPathFormat(item.path) ?: DiscFormat.BluRay }
         val multiDisc = item.groupedResource && disc != null
+        val episode = requestedEpisode?.takeIf { span != null && it in span && disc == DiscFormat.Iso && bluRayMenu != true }
         val menu = disc.supportsBluRayMenu() && (bluRayMenu ?: multiDisc)
         val iso = disc == DiscFormat.Iso
         // Preserve the signed upstream URL. The Zidoo identifies HTTP images by the player-facing path.
@@ -331,10 +365,12 @@ class PlaybackPreparer(
         suspend fun build(relayed: Boolean, resumeMs: Long = startPositionMs): PreparedPlayback {
             // A position within one title on the disc cannot identify that title on a later launch.
             val attemptStartMs = if (multiDisc) 0L else resumeMs
+            var file: RangeFile? = null
+            var clip: DiscClip? = null
             var relayUrl: String? = null
             val relayFailure = java.util.concurrent.atomic.AtomicReference<String?>()
             try {
-                if (relayed) withContext(Dispatchers.IO) {
+                if (relayed && dav == null) withContext(Dispatchers.IO) {
                     // Capture before returning to the caller so cancellation can still revoke it.
                     val localRelay = requireNotNull(relay)
                     val external = media != null && !MorePlayStream.sameOrigin(media.url, requireNotNull(session.baseUrl.toHttpUrlOrNull()))
@@ -352,7 +388,35 @@ class PlaybackPreparer(
                         cacheDisc = iso && (media != null || network.optimized), policy = network,
                         initial = endpoint.initial.takeIf { media == null && directUrl == endpoint.url }, onMorePlayFailure = if (media != null) relayFailure::set else null)
                 }
-                val url = relayUrl ?: directUrl
+                val url = if (dav != null || episode != null && relayUrl != null) withContext(Dispatchers.IO) {
+                    val reader = RangeFile(dav ?: okhttp3.Request.Builder().url(requireNotNull(relayUrl)).build())
+                    file = reader
+                    try {
+                        val whole = reader.open()
+                        if (episode != null && span != null) {
+                            clip = try { reader.episode(span.last - span.first + 1, episode - span.first) }
+                            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                            catch (_: Exception) { null }
+                        }
+                        val selected = clip
+                        when {
+                            selected != null -> {
+                                ZLog.i(TAG, "disc episode=$episode playlist=${selected.playlist} clip=${selected.stream}")
+                                reader.serve(selected.region, "m2ts")
+                            }
+                            dav == null -> requireNotNull(relayUrl)
+                            else -> reader.serve(whole, if (iso) "iso" else dav.url.pathSegments.last().substringAfterLast('.', "bin"))
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (e: MappedPlaybackError) { if (dav != null) throw e else requireNotNull(relayUrl) }
+                    catch (_: Exception) {
+                        if (dav != null) throw MappedPlaybackError("WebDAV 无法读取文件，请检查地址、证书和分段读取支持")
+                        requireNotNull(relayUrl)
+                    }
+                } else relayUrl ?: directUrl
+                val singleClip = clip != null
+                val useMenu = !singleClip && (menu || episode != null)
+                val display = if (singleClip) item.copy(indexNumber = episode, indexNumberEnd = null) else item
                 val viaIntent = subtitles == SubtitleDelivery.IntentExtras
                 val danmuLocal = if (!iso && danmu != null && subtitles == SubtitleDelivery.LocalStrm && localStrm != null) {
                     danmuSession(session, item, source, tracks, url, danmu, localStrm)
@@ -361,7 +425,7 @@ class PlaybackPreparer(
                 val externals = if (viaIntent) externalSubtitles(session, item, source) else emptyList()
                 ZLog.i(
                     TAG,
-                    "source ${source.id} via ${if (endpoint.direct) "DirectStreamUrl" else "/Videos/stream"}; " +
+                    "source ${source.id} via ${if (dav != null) "WebDAV" else if (endpoint.direct) "DirectStreamUrl" else "/Videos/stream"}; " +
                         "tracks emby=$tracks default=(${source.defaultAudioStreamIndex},${source.defaultSubtitleStreamIndex}) -> zidoo audio=$audioIdx sub=$subtitleIdx; external subs=${externals.size}",
                 )
                 // An external subtitle for com.zidoo.player: the video URL (direct or relay, unchanged) goes
@@ -380,19 +444,19 @@ class PlaybackPreparer(
                 val launch = buildZidooLaunch(
                     ZidooLaunchRequest(
                         url = local?.uri ?: url,
-                        container = if (iso) "iso" else source.container,
-                        title = item.displayTitle,
+                        container = if (singleClip) "mp2t" else if (iso) "iso" else source.container,
+                        title = display.displayTitle,
                         startPositionMs = attemptStartMs,
                         loadingImageUrl = images.backdrop,
                         clearLogoUrl = images.logo,
-                        subtitleSearchTitle = subtitleSearchTitle(item),
-                        fileName = fileName,
+                        subtitleSearchTitle = subtitleSearchTitle(display),
+                        fileName = if (singleClip) "stream.m2ts" else fileName,
                         userAgent = client.identity(session).userAgent,
                         audioIdx = audioIdx,
                         subtitleIdx = subtitleIdx,
                         externalSubtitles = externals,
                         subtitlePid = local?.subtitlePid,
-                        bluRayMenu = menu,
+                        bluRayMenu = useMenu,
                     ),
                 )
                 val reporter = EmbyPlaybackReporter(client, session, item.id, source.id, info.playSessionId, runTimeTicks)
@@ -406,23 +470,24 @@ class PlaybackPreparer(
                         build(true, resumeMs)
                     }) else null,
                     statusPaths = setOfNotNull(url, local?.uri),
-                    releaseRelay = { relayUrl?.let { relay?.unregister(it) } },
+                    releaseRelay = { file?.close(); relayUrl?.let { relay?.unregister(it) } },
                     selection = PlaybackSelection.capture(source, picked),
                     version = if (media != null) source.forDisplayCache() else source,
-                    disc = disc, menu = menu,
+                    disc = disc, menu = useMenu, mapped = dav != null,
                     relaysRequiredHeaders = media?.requiresHeaders == true,
                     relayFailure = relayFailure::get,
                 )
             } catch (e: Exception) {
+                file?.close()
                 relayUrl?.let { relay?.unregister(it) }
                 throw e
             }
         }
         // The system player cannot use the proxy: a proxied line plays through the relay, which can.
-        val viaProxy = relay != null && proxied(directUrl)
+        val viaProxy = dav == null && relay != null && proxied(directUrl)
         if (viaProxy) ZLog.i(TAG, "line goes through the proxy; playing through the local relay")
         val quarkDisc = relay != null && iso && quarkProxy
-        val relayed = quarkDisc || (relay != null && profile.preferRelay) || viaProxy || needsIsoAlias || media?.requiresHeaders == true
+        val relayed = dav != null || (episode != null && relay != null) || quarkDisc || (relay != null && profile.preferRelay) || viaProxy || needsIsoAlias || media?.requiresHeaders == true
         ZLog.i(TAG, "playback policy=$profile relay=$relayed")
         return build(relayed)
     }

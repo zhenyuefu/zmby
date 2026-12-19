@@ -33,10 +33,13 @@ internal fun sharedVersionProgress(
     val possible = own.filterNot { it.ref.key in confirmed }.mapTo(hashSetOf()) { it.ref.key }
     val candidates = own.filter { it.ref.key in confirmed }.map { it.ref } +
         stored.filterNot { it.key in possible }.map { it.withPlaybackProgress(records) }
-    val progress = latestPlayback(candidates, order)
+    // One disc can appear on several episodes. Never project a single episode's
+    // position onto it, or the disc's watched state onto the single files.
+    val mixed = own.any { it.item.rangeEnd != null } && own.any { it.item.rangeEnd == null }
+    val progress = latestPlayback(if (mixed) candidates.filterNot { it.item.groupedResource } else candidates, order)
     // Choose the preferred physical edition before projecting the work's position onto its copies.
     val preferred = playbackDefault(own, memory, percent, seriesMemory)
-    val shared = own.map { v -> if (v.ref.key in confirmed) v.copy(item = v.item.withSharedPlayback(progress)) else v }
+    val shared = own.map { v -> if ((!mixed || !v.item.groupedResource) && v.ref.key in confirmed) v.copy(item = v.item.withSharedPlayback(progress)) else v }
     return VersionProgress(shared, shared.firstOrNull { it.key == preferred?.key })
 }
 

@@ -21,6 +21,7 @@ FILES = (
     'gradle/wrapper/gradle-wrapper.jar', 'gradle/wrapper/gradle-wrapper.properties',
     'app/src/main/assets/remote/index.html', 'app/src/main/assets/remote/remote.css',
     'app/src/main/assets/remote/remote.js',
+    'app/src/main/assets/remote/settings.js',
     'app/build.gradle.kts', 'app/compose-stability.conf', 'app/proguard-rules.pro',
     'devtools/fake-zidoo-player/build.gradle.kts',
     'baselineprofile/build.gradle.kts',

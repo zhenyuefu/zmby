@@ -49,15 +49,19 @@ internal class RemoteLibrary(private val app: ZmbyApp) {
     private val works = Options<List<ServerItem>>()
     private data class Season(val series: ServerItem, val season: BaseItemDto, val entries: List<ServerItem>? = null)
     private val seasons = Options<List<Season>>()
-    private val episodes = Options<ServerItem>()
+    private val episodes = Options<EpisodeSlot>()
     private val versions = Options<Version>()
+    private var shownEpisode: Int? = null
     private val settings = RemoteSettings(app)
 
     suspend fun handle(op: String, d: JSONObject): JSONObject = when (op) {
         "search" -> search(d.term())
         "seasons" -> seasons(works[d.getLong("work")])
         "episodes" -> episodes(seasons[d.getLong("season")])
-        "versions" -> versions(if (d.has("episode")) episodes[d.getLong("episode")] else works[d.getLong("work")].first())
+        "versions" -> if (d.has("episode")) {
+            val slot = episodes[d.getLong("episode")]
+            versions(slot.copies.first(), slot = slot)
+        } else versions(works[d.getLong("work")].first())
         "current" -> {
             val active = withContext(Dispatchers.Main) { app.activePlayback }?.takeIf { it.launchedAt == d.getLong("id") }
                 ?: reject("播放已切换")
@@ -72,9 +76,9 @@ internal class RemoteLibrary(private val app: ZmbyApp) {
         return v
     }
 
-    suspend fun play(d: JSONObject, launch: suspend (Version, TrackChoice) -> Unit): JSONObject {
+    suspend fun play(d: JSONObject, launch: suspend (Version, TrackChoice, Int?) -> Unit): JSONObject {
         val v = selected(d)
-        launch(v, trackChoice(v, d))
+        launch(v, trackChoice(v, d), shownEpisode)
         return json()
     }
 
@@ -144,19 +148,30 @@ internal class RemoteLibrary(private val app: ZmbyApp) {
     private suspend fun episodes(group: List<Season>): JSONObject {
         val all = partial(group) { (ref, season, entries) -> entries ?: seasonEntries(ref, season) }
         episodes.clear()
-        val rows = all.sortedWith(compareBy<ServerItem> { it.item.seriesDisc?.number ?: Int.MAX_VALUE }.thenBy { it.item.indexNumber ?: Int.MAX_VALUE })
-            .groupBy { it.item.seriesDisc ?: it.item.indexNumber?.let { n -> n to it.item.rangeEnd } ?: it.key }.values.flatMap { copies ->
-                val ambiguous = copies.mapNotNull { it.item.tmdb() }.distinct().size > 1 ||
-                    copies.distinctBy { it.server }.size != copies.size
-                (if (ambiguous) copies else copies.take(1)).map {
-                    val label = it.item.seriesDisc?.label ?: it.item.episodeNumbers ?: titleOf(it.item)
-                    json("episode" to episodes.add(it), "disc" to (it.item.seriesDisc != null), "range" to (it.item.rangeEnd != null), "title" to if (ambiguous) "$label · ${titleOf(it.item)}" else label)
-                }
+        val rows = serverEpisodeSlots(all).sortedWith(compareBy<EpisodeSlot> {
+            it.copies.first().item.seriesDisc?.number ?: Int.MAX_VALUE
+        }.thenBy { it.number ?: Int.MAX_VALUE }).groupBy { slot ->
+            val ref = slot.copies.first()
+            ref.item.seriesDisc ?: slot.number?.let { n ->
+                Triple(ref.item.parentIndexNumber, n, ref.item.rangeEnd.takeIf { ref.item.discEpisodes == null })
+            } ?: ref.key
+        }.values.flatMap { slots ->
+            val singles = slots.filter { it.copies.first().item.discEpisodes == null }
+            val primary = singles.map { it.copies.first() }
+            val ambiguous = primary.mapNotNull { it.item.tmdb() }.distinct().size > 1 ||
+                primary.distinctBy { it.server }.size != primary.size
+            (if (ambiguous) slots else slots.take(1)).map { slot ->
+                val item = slot.copies.first().item
+                val projected = item.discEpisodes != null
+                val label = if (projected) slot.number.toString() else item.seriesDisc?.label ?: item.episodeNumbers ?: titleOf(item)
+                json("episode" to episodes.add(slot), "disc" to (item.seriesDisc != null),
+                    "range" to (!projected && item.rangeEnd != null), "title" to if (ambiguous) "$label · ${titleOf(item)}" else label)
             }
+        }
         return json("episodes" to JSONArray(rows))
     }
 
-    private suspend fun versions(ref: ServerItem, current: app.zmby.emby.MediaSourceInfo? = null): JSONObject = coroutineScope {
+    private suspend fun versions(ref: ServerItem, current: app.zmby.emby.MediaSourceInfo? = null, slot: EpisodeSlot? = null): JSONObject = coroutineScope {
         val server = app.registry.get(ref.server)?.takeIf { it.enabled } ?: reject("来源已停用")
         val item = if (current != null) ref.item else library.item(ref.server, ref.item.id).let {
             it.withEpisodeNumbersFrom(ref.item).copy(seriesId = it.seriesId ?: ref.item.seriesId)
@@ -175,16 +190,30 @@ internal class RemoteLibrary(private val app: ZmbyApp) {
             }
             else -> emptyList()
         }
-        val all = own.await().map { Version(server, item, it) } + found.filterIsInstance<ServerVersions.Found>().flatMap { hit ->
+        val extra = slot?.copies.orEmpty().drop(1)
+        val discs = if (extra.isEmpty()) emptyList() else partialOrEmpty {
+            partial(extra) { disc ->
+                val status = app.registry.get(disc.server)?.takeIf { it.enabled } ?: return@partial emptyList()
+                val full = library.item(disc.server, disc.item.id).withEpisodeNumbersFrom(disc.item)
+                require(full.id == disc.item.id && full.parentIndexNumber == disc.item.parentIndexNumber &&
+                    full.indexNumber == disc.item.indexNumber && full.rangeEnd == disc.item.rangeEnd)
+                library.displaySources(disc.server, full).map { Version(status, full, it) }
+            }
+        }
+        val all = discs + own.await().map { Version(server, item, it) } + found.filterIsInstance<ServerVersions.Found>().flatMap { hit ->
             val origin = app.registry.get(hit.server) ?: return@flatMap emptyList()
             if (!origin.enabled || (item.seriesDisc == null && item.tmdb() != null && hit.item.tmdb() != null && item.tmdb() != hit.item.tmdb()))
                 return@flatMap emptyList()
             hit.sources.map { Version(origin, hit.item, it) }
         }
         versions.clear()
+        shownEpisode = slot?.number
         val rows = all.filterNot { it.source.loadingResource }.distinctBy { it.key }.map { describe(it) }
         if (rows.isEmpty()) reject("没有可用版本，请稍后重试")
-        json("title" to item.displayTitle, "versions" to JSONArray(rows))
+        val title = if (slot != null && item.discEpisodes != null)
+            listOfNotNull(item.seriesName, "第 ${item.parentIndexNumber} 季 · 第 ${slot.number} 集").joinToString(" ")
+        else item.displayTitle
+        json("title" to title, "versions" to JSONArray(rows))
     }
 
     private suspend fun <T> partialOrEmpty(block: suspend () -> List<T>): List<T> =
@@ -203,7 +232,8 @@ internal class RemoteLibrary(private val app: ZmbyApp) {
         fun rows(list: List<TrackRow>) = JSONArray(list.map { json("id" to it.embyIndex, "title" to it.language, "detail" to it.format) })
         val quality = listOfNotNull(resolutionLabel(source) ?: source.container?.uppercase(), hdrBadge(source.videoStream))
         return json("version" to versions.add(v), "server" to v.server.name, "size" to formatSize(source.size),
-            "quality" to quality.joinToString(" · ").ifBlank { "版本" }, "badges" to versionBadges(source).filterNot { it in quality }.joinToString(" · "),
+            "quality" to quality.joinToString(" · ").ifBlank { "版本" }, "badges" to (versionBadges(source).filterNot { it in quality } +
+                listOfNotNull(v.item.rangeEnd?.let { "含第 ${v.item.episodeNumbers} 集" })).joinToString(" · "),
             "audios" to rows(audio), "subs" to rows(subs),
             "audio" to ((chosen.audio ?: source.defaultAudioStreamIndex)?.takeIf { id -> audio.any { it.embyIndex == id } }
                 ?: audio.firstOrNull { it.tag == "默认" }?.embyIndex ?: audio.firstOrNull()?.embyIndex),

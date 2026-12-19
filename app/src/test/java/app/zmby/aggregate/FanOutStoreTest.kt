@@ -15,7 +15,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /** The persistent half of FanOut's request cache (统一数据层 ①③). */
 class FanOutStoreTest {
-    private class MemoryStore(var now: () -> Long) : ResultStore {
+    private open class MemoryStore(var now: () -> Long) : ResultStore {
         val rows = ConcurrentHashMap<List<String>, Pair<String, Long>>()
         override suspend fun read(kind: String, key: String, server: String, maxAgeMs: Long) =
             rows[listOf(kind, key, server)]?.takeIf { now() - it.second in 0 until maxAgeMs }?.first
@@ -80,6 +80,30 @@ class FanOutStoreTest {
             assertEquals("real", (result as Outcome.Ok).value)
         }
         assertEquals(2, calls.get())
+    }
+
+    @Test fun refreshWaitsForDelayedRoomDropsAndIgnoresOldStepWrites() = runBlocking {
+        val slow = object : MemoryStore({ now }) {
+            override suspend fun drop(kind: String, key: String, servers: List<String>) {
+                delay(50)
+                super.drop(kind, key, servers)
+            }
+            override suspend fun dropKinds(kinds: List<String>, servers: List<String>) {
+                delay(50)
+                super.dropKinds(kinds, servers)
+            }
+        }
+        val f = FanOut(Book(), clock = { now }, results = slow, login = { who })
+        val calls = AtomicInteger()
+        val step = Persist(FanOut.KIND_SEASONS, String.serializer())
+        ask(f, calls)
+        f.step("a", "list", 500, step) { "old" }
+        f.invalidate(listOf("versions", "movie-1"), listOf("a"), persist)
+        f.invalidateSteps(listOf("a"))
+        assertEquals("new", (ask(f, calls, "new") as Outcome.Ok).value)
+        assertEquals("updated", f.step("a", "list", 500, step) { "updated" })
+        f.step("a", "late", 500, step) { f.invalidateSteps(listOf("a")); "stale" }
+        assertEquals("fresh", f.step("a", "late", 500, step) { "fresh" })
     }
 
     @Test fun `steps are stored too and a manual refresh drops them`() = runBlocking {

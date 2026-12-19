@@ -306,7 +306,70 @@ class SeriesPipelineTest {
         h.close()
     }
 
-    @Test fun discAndSingleAtTheSameSlotKeepSeparateResourcesAndFocus() = runTest {
+    @Test fun catalogShowsSameDiscOnEveryCoveredEpisodeAlongsideSingles() = runTest {
+        val disc = episode("image", 1, 8).copy(indexNumberEnd = 13, path = "S01E08-E13.iso", userData = UserItemData(played = true))
+        val fake = Fake().apply {
+            catalogPages[1] = (7..14).map { CatalogEpisode("10$it", 1, it, "Episode $it") }
+            next = disc
+            resourceFlow = flowOf(Outcome.Ok("a", listOf(
+                ResourceBatch("a", listOf(ServerItem("a", disc)), true),
+                ResourceBatch("b", listOf(ServerItem("b", episode("single", 1, 9))), true)), 1))
+        }
+        val h = Harness(this, fake, canonical = tmdbWork)
+        advanceUntilIdle()
+        val rows = h.pipeline.state.value.episodes
+        assertEquals((7..14).map { "s1:e$it" }, rows.map { it.key })
+        assertEquals("s1:e8", h.pipeline.currentKey.value)
+        assertEquals((8..13).toList(), rows.filter { it.resources.any { r -> r.key == "a:image" } }.map { it.item.indexNumber })
+        assertEquals(listOf("b:single", "a:image"), rows[2].resources.map { it.key })
+        assertTrue(rows.all { it.item.userData?.played != true && it.item.rangeEnd == null })
+        assertEquals("Episode 9", rows[2].item.name)
+        assertEquals("播放 S1 E9", seriesActionLabel(rows[2].item, disc, app.zmby.media.DiscFormat.Iso, 0))
+        h.close()
+    }
+
+    @Test fun refreshReplacesWrongSpanWithTwoCorrectedDiscsKeepingEpisodeFocus() = runTest {
+        fun image(id: String, first: Int, last: Int) = ServerItem("a",
+            episode(id, 1, first).copy(indexNumberEnd = last, path = "$id.iso"))
+        fun answer(vararg images: ServerItem) = flowOf(Outcome.Ok("a",
+            listOf(ResourceBatch("a", images.toList(), true)), 1))
+        val fake = Fake().apply {
+            catalogPages[1] = (1..10).map { CatalogEpisode("10$it", 1, it, "Episode $it") }
+            resourceFlow = answer(image("old", 8, 13))
+        }
+        val h = Harness(this, fake, canonical = tmdbWork)
+        advanceUntilIdle()
+        h.pipeline.pick("s1:e9")
+        assertEquals("old", h.pipeline.state.value.episodes[8].resources.single().item.id)
+        fake.resourceFlow = answer(image("first", 1, 5), image("second", 6, 10))
+        h.pipeline.resourceRetry.value++
+        advanceUntilIdle()
+        val rows = h.pipeline.state.value.episodes
+        assertEquals("s1:e9", h.pipeline.currentKey.value)
+        assertEquals((1..10).toList(), rows.map { it.item.indexNumber })
+        assertEquals(List(5) { "first" } + List(5) { "second" }, rows.map { it.resources.single().item.id })
+        h.close()
+    }
+
+    @Test fun serverOnlyDiscFillsGapsButNeverExpandsUntrustedNumbers() = runTest {
+        val disc = episode("image", 1, 8).copy(indexNumberEnd = 13, mediaSources = listOf(app.zmby.emby.MediaSourceInfo("iso", container = "iso")))
+        val fake = Fake().apply {
+            seasons = listOf(season("s1", 1))
+            episodes["s1"] = listOf(disc, episode("single", 1, 9), episode("empty", 1, 10).copy(locationType = "Virtual"),
+                disc.copy(id = "bad", indexNumber = 14, indexNumberEnd = Int.MAX_VALUE))
+        }
+        val h = Harness(this, fake)
+        advanceUntilIdle()
+        val rows = h.pipeline.state.value.episodes
+        assertEquals((8..14).toList(), rows.map { it.item.indexNumber })
+        assertEquals(listOf("single", "image"), rows[1].resources.map { it.item.id })
+        assertEquals(listOf("image"), rows[2].resources.map { it.item.id })
+        assertEquals(13, rows[5].resources.single().item.rangeEnd)
+        assertEquals(Int.MAX_VALUE, rows.last().item.rangeEnd)
+        h.close()
+    }
+
+    @Test fun combinedVideoAndSingleKeepSeparateResourcesAndFocus() = runTest {
         val disc = episode("disc", 1, 1).copy(indexNumberEnd = 4)
         val fake = Fake().apply {
             catalogPages[1] = (1..5).map { CatalogEpisode("10$it", 1, it, "Episode $it") }

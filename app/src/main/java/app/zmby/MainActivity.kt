@@ -116,6 +116,7 @@ private fun App(activity: MainActivity) {
         }
         onDispose { activity.zmby.remote.detach(activity) }
     }
+    app.zmby.ui.screens.PhoneApproval()
     BackHandler(enabled = stack.size > 1) { nav.back() }
     val entry = stack.last()
     androidx.compose.runtime.LaunchedEffect(entry.id) {

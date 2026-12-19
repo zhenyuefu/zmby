@@ -114,7 +114,8 @@ fun SeriesScreen(nav: Nav, server: String, seriesId: String, episodeId: String? 
         }
     }
     fun playVersion(v: Version, startMs: Long, versions: VersionsState, menu: Boolean? = null) =
-        play(context, v.ref, startMs, v.source.id, tracks(v), versions.alternatesTo(v), versions.copies, menu, player::launch)
+        play(context, v.ref, startMs, v.source.id, tracks(v), versions.alternatesTo(v), versions.copies, menu,
+            episode = vm.episodeView.value.shown?.item?.indexNumber, launch = player::launch)
     val scroll = rememberDetailListState()
     val heading = rememberDetailHeading(scroll, gap = 20f)
     val rowState = rememberLazyListState()
@@ -134,7 +135,7 @@ fun SeriesScreen(nav: Nav, server: String, seriesId: String, episodeId: String? 
             val selected = selection.selected(view)
             pick(row.key)
             if (row.key == view.shown?.key && selected != null) playVersion(selected, selected.item.resumeMs, view.versions)
-            else row.resources.firstOrNull()?.let { play(context, it, row.item.resumeMs, launch = player::launch) }
+            else row.resources.firstOrNull()?.let { play(context, it, row.item.resumeMs, episode = row.item.indexNumber, launch = player::launch) }
         }
     }
     if (s == null) {
@@ -216,7 +217,7 @@ fun SeriesScreen(nav: Nav, server: String, seriesId: String, episodeId: String? 
             }
             detailItem(SECTION_EPISODES) {
                 DetailBlock(accordion, SECTION_EPISODES) {
-                    SeriesEpisodesBlock(nav, pipeline, accordion, unsorted, { unsorted = it }, today, rowState, currentCard, focusedKey, playRow,
+                    SeriesEpisodesBlock(nav, vm, accordion, unsorted, { unsorted = it }, today, rowState, currentCard, focusedKey, playRow,
                         finishedCopy, finishedSeason, { finishedCopy = null }, quickPickKey, onMappings = { source -> mappingSource = source; mappingsOpen = true })
                 }
             }
@@ -251,12 +252,13 @@ fun SeriesScreen(nav: Nav, server: String, seriesId: String, episodeId: String? 
  */
 @Composable
 private fun SeriesEpisodesBlock(
-    nav: Nav, pipeline: SeriesPipeline, accordion: Accordion, unsorted: Boolean, setUnsorted: (Boolean) -> Unit, today: String,
+    nav: Nav, vm: SeriesViewModel, accordion: Accordion, unsorted: Boolean, setUnsorted: (Boolean) -> Unit, today: String,
     rowState: androidx.compose.foundation.lazy.LazyListState, currentCard: FocusRequester, focusedKey: MutableState<String?>,
     playRow: (EpisodeRow) -> Unit, finishedCopy: String?, finishedSeason: Int, handled: () -> Unit, quickPickKey: MutableState<String?>,
     onMappings: (ServerItem?) -> Unit,
 ) {
     TraceRecomposition("Series.episodes")
+    val pipeline = vm.pipeline
     val data by pipeline.state.collectAsStateWithLifecycle()
     val directoryWork = data.directoryWork
     val seasons = data.seasons
@@ -285,7 +287,7 @@ private fun SeriesEpisodesBlock(
             return@LaunchedEffect
         }
         if (index < 0) return@LaunchedEffect
-        if (episodes[index].item.seriesDisc != null) { handled(); return@LaunchedEffect }
+        if (episodes[index].resources.any { it.key == copy && (it.item.seriesDisc != null || it.item.discEpisodes != null) }) { handled(); return@LaunchedEffect }
         val last = episodes[index].item.let { it.rangeEnd ?: it.indexNumber }
         val next = episodes.drop(index + 1).firstOrNull { row -> last == null || row.item.indexNumber?.let { it > last } != false }
         handled()
@@ -331,6 +333,7 @@ private fun SeriesEpisodesBlock(
         }, labelPrefix = "季")
       }
       if (directoryWork != null) MappingChip(data.mappings.size) { onMappings(null) }
+      SeriesRefresh(vm, pending)
     }
     episodeError?.let { Text(it, color = Z.warn, modifier = Modifier.padding(horizontal = 80.dp)); GlassButton("重试目录", { pipeline.resourceRetry.value++ }, Modifier.padding(start = 80.dp)) }
     data.directoryNote?.let { note ->
@@ -351,6 +354,21 @@ private fun SeriesEpisodesBlock(
             accordion.entry(SECTION_EPISODES), focusedKey, playRow)
     }
   }
+}
+
+@Composable
+private fun SeriesRefresh(vm: SeriesViewModel, pending: Int) {
+    val view by vm.episodeView.collectAsStateWithLifecycle()
+    var refreshing by remember { mutableStateOf(false) }
+    val loading by vm.pipeline.serverLoading.collectAsStateWithLifecycle()
+    val searching = loading || pending > 0 || view.versions.searching > 0
+    LaunchedEffect(refreshing, searching) {
+        if (refreshing && !searching) { delay(400); refreshing = false }
+    }
+    StatusPill(if (refreshing) "刷新中…" else "刷新", {
+        refreshing = true
+        vm.refreshSeries()
+    }, glyph = Glyph.Refresh, busy = refreshing, focusKey = "series:refresh")
 }
 
 /** 剧集映射 with the whole series' resources; subscribes only while it is open. */
@@ -409,8 +427,10 @@ private fun SeriesHeaderHost(
         else -> "暂无资源"
     }
     SeriesHeader(ref, display, heading, shown?.item, selected, seriesCopies,
-        watchedRef = shown?.canonical?.takeIf { shown.item.rangeEnd == null }?.let { ep -> directoryWork?.let { ServerItem("catalog", it.item(ep).copy(userData = shown.item.userData)) } } ?: selected?.ref,
-        episodeCopies = versions.instances + shown?.resources.orEmpty(),
+        watchedRef = shown?.canonical?.takeIf { shown.item.rangeEnd == null && selected?.item?.rangeEnd == null }?.let { ep -> directoryWork?.let { ServerItem("catalog", it.item(ep).copy(userData = shown.item.userData)) } } ?: selected?.ref,
+        episodeCopies = (versions.instances + shown?.resources.orEmpty()).filter {
+            it.item.rangeEnd == selected?.item?.rangeEnd && (it.item.rangeEnd == null || it.item.indexNumber == selected?.item?.indexNumber)
+        },
         onPlay = { _, v, start -> v?.let { playVersion(it, start, versions, null) } },
         playButton = playButton,
         initialFocusKey = initialFocusKey, onFocusChanged = onFocusChanged,
@@ -538,18 +558,14 @@ private fun EpisodeRowSection(
             val status = episodeStatus(row.resources, row.canonical?.date, today, searching = searching, failed = failed)
             // Lambdas that capture only stable values, so cards whose own data did not change skip.
             MediaCard16x9(row.image, onClick = { playRow(row) }, width = 340.dp,
-                topStart = if (disc != null) "原盘" else row.item.rangeEnd?.takeIf { row.item.userData?.played != true && row.item.mediaSources.any(::isDiscImage) }
-                    ?.let { "原盘 · ${it.toLong() - requireNotNull(row.item.indexNumber) + 1} 集" },
+                topStart = "原盘".takeIf { disc != null },
                 topEnd = status.label,
                 watched = disc == null && row.item.userData?.played == true, progress = if (disc == null) progressFraction(row.item) else 0f, onFocus = { focusedKey.value = row.key },
                 focusKey = "episode:${row.key}",
                 dim = if (status.dim) 0.4f else 1f,
                 modifier = if (row.key == shownKey) Modifier.focusRequester(currentCard).focusRequester(entry) else Modifier) {
                 if (disc != null) {
-                    Column {
-                        Text(disc.label, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                        Text("整盘收录 · 按 OK 进入蓝光导航", fontSize = 18.sp, color = Z.textSecondary)
-                    }
+                    Text(disc.label, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                     return@MediaCard16x9
                 }
                 val number = "第 ${row.item.episodeNumbers ?: "?"} 集"
@@ -569,9 +585,8 @@ private fun EpisodeText(episodes: List<EpisodeRow>, focusedKey: State<String?>, 
     val row = (focusedKey.value ?: shownKey)?.let { key -> episodes.firstOrNull { it.key == key } } ?: return
     Column(Modifier.padding(start = 80.dp, end = 80.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         val disc = row.item.seriesDisc
-        val hint = if (disc != null || row.item.rangeEnd != null && row.item.mediaSources.any { discFormat(it).supportsBluRayMenu() })
-            "盘内选集，不自动记录进度" else episodeName(row.item)
-        Text(listOfNotNull(disc?.label ?: "第 ${row.item.episodeNumbers ?: "?"} 集", hint).joinToString(" · "), fontSize = 32.sp, fontWeight = FontWeight.ExtraBold)
+        val title = disc?.label ?: listOfNotNull("第 ${row.item.episodeNumbers ?: "?"} 集", episodeName(row.item)).joinToString(" · ")
+        Text(title, fontSize = 32.sp, fontWeight = FontWeight.ExtraBold)
         row.item.overview?.takeIf { disc == null && it.isNotBlank() }?.let { Text(it, fontSize = 21.sp, lineHeight = 32.sp, color = Z.textSecondary, maxLines = 3, modifier = Modifier.width(1100.dp)) }
     }
 }
@@ -767,6 +782,6 @@ private fun multiEpisodeDisc(version: Version?): DiscFormat? {
 internal fun seriesActionLabel(current: BaseItemDto, item: BaseItemDto, disc: DiscFormat?, resumeMs: Long): String {
     val code = episodeCode(current)
     if (disc == null) return seriesPlayLabel(code, resumeMs, remainingLabel(item))
-    val action = if (disc.supportsBluRayMenu()) "蓝光导航" else "播放"
+    val action = if (disc.supportsBluRayMenu() && !(disc == DiscFormat.Iso && item.discEpisodes != null && current.rangeEnd == null)) "蓝光导航" else "播放"
     return listOfNotNull(action, code).joinToString(" ")
 }

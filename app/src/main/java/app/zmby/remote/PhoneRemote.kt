@@ -4,6 +4,8 @@ import android.os.Build
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.Window
+import app.zmby.data.ImportSession
+import app.zmby.data.ServerImportPage
 import app.zmby.MainActivity
 import app.zmby.PlaybackActivity
 import app.zmby.ZmbyApp
@@ -89,7 +91,18 @@ internal class RemoteAccess(private val clock: () -> Long = SystemClock::elapsed
     }
 }
 
+internal data class PhonePage(val page: String, val server: String? = null, val field: String? = null)
+
 internal class PhoneRemote(private val app: ZmbyApp) {
+    val transfers = MutableStateFlow<ImportSession?>(null)
+    private var destination: JSONObject? = null
+
+    /** Issued on the TV. The phone acknowledges the ID after opening the page. */
+    fun show(page: PhonePage) {
+        destination = json("id" to UUID.randomUUID().toString(), "page" to page.page,
+            "server" to page.server, "field" to page.field)
+    }
+
     val tv = Build.MODEL.takeUnless { it.isNullOrBlank() } ?: "电视"
     // A new instance closes the pairing dialog even when both clients have the same label.
     class Phone(val label: String)
@@ -98,7 +111,6 @@ internal class PhoneRemote(private val app: ZmbyApp) {
     private var host: MainActivity? = null
     private var goHome: (() -> Unit)? = null
     private var launching = false
-    var localConfirmation = false
     @Volatile private var session: Connection? = null
 
     fun attach(activity: MainActivity, home: () -> Unit) {
@@ -123,13 +135,16 @@ internal class PhoneRemote(private val app: ZmbyApp) {
     private fun focused() = windows.lastOrNull { it.decorView.hasWindowFocus() }
         ?: host?.window?.takeIf { it.decorView.hasWindowFocus() }
 
-    private fun ready() = !localConfirmation && !launching && app.activePlayback == null && focused() != null
+    private fun ready() = transfers.value?.pending?.value == null && !launching && app.activePlayback == null && focused() != null
 
     fun disconnect() {
         val old = session ?: return
         old.access.revoke()
         session = null
         phone.value = null
+        destination = null
+        transfers.value?.close()
+        transfers.value = null
         app.appScope.launch(Dispatchers.IO) { old.http?.stop() }
     }
 
@@ -163,6 +178,10 @@ internal class PhoneRemote(private val app: ZmbyApp) {
         val access = RemoteAccess()
         @Volatile var http: MiniHttpServer? = null
         private val library = RemoteLibrary(app)
+        private val preferences = PhonePreferences(app) { checkActive() }
+        private val transfer = ImportSession(app.lanServer,
+            add = { e -> app.library.addServer(e.url, e.user, e.password, e.name, e.lineName) },
+            backups = app.backups, relogin = { app.registry.all.map { it.config }.filter { it.needsLogin } })
         private val busy = Semaphore(1)
         private lateinit var address: String
         private var noSeek = -1L
@@ -184,8 +203,14 @@ internal class PhoneRemote(private val app: ZmbyApp) {
             val origin = req.header("origin")
             if (req.header("host") != address || (origin != null && origin != "http://$address")) return ex.sendText(403, "")
             if (req.method == "GET") {
+                if (req.path == "/manage") {
+                    return ex.sendText(200, ServerImportPage.html, "text/html; charset=utf-8", listOf(
+                        "Content-Security-Policy" to "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'",
+                        "Referrer-Policy" to "no-referrer", "X-Content-Type-Options" to "nosniff"))
+                }
                 val (file, type) = when (req.path) {
                     "/" -> "index.html" to "text/html"
+                    "/settings.js" -> "settings.js" to "text/javascript"
                     "/remote.js" -> "remote.js" to "text/javascript"
                     "/remote.css" -> "remote.css" to "text/css"
                     else -> return ex.sendText(404, "")
@@ -195,16 +220,29 @@ internal class PhoneRemote(private val app: ZmbyApp) {
                     "Content-Security-Policy" to "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
                     "Referrer-Policy" to "no-referrer", "X-Content-Type-Options" to "nosniff"))
             }
-            if (req.method != "POST" || req.path != "/api" || origin == null) return ex.sendText(403, "")
+            if (req.method != "POST" || origin == null) return ex.sendText(403, "")
             val key = req.header("authorization")?.takeIf { it.startsWith("Bearer ") }?.drop(7)
-            val body = ex.readBody(4096) ?: return ex.sendText(400, "")
+            if (req.path == "/manage" || req.path.startsWith("/manage/")) {
+                if (req.path == "/manage/ping") {
+                    if (!access.accepts(key)) return ex.sendText(403, "")
+                    return transfer.pairedRequest(ex)
+                }
+                if (!busy.tryAcquire()) return ex.sendText(409, "请稍后重试")
+                try {
+                    if (!access.accepts(key, req.header("x-command")?.toLongOrNull() ?: -1)) return ex.sendText(403, "")
+                    if (!runBlocking(Dispatchers.Main) { ready() }) return ex.sendText(409, "请先回到电视上的 zmby")
+                    return transfer.pairedRequest(ex)
+                } finally { busy.release() }
+            }
+            if (req.path != "/api") return ex.sendText(404, "")
+            val body = ex.readBody(32 * 1024) ?: return ex.sendText(400, "")
             val data = runCatching { JSONObject(body.decodeToString()) }.getOrNull()
                 ?: return ex.sendText(400, "")
             val op = data.optString("op")
             val result = try {
                 runBlocking {
                     withTimeout(40_000) {
-                        if (op == "status") return@withTimeout if (access.accepts(key)) status() else null
+                        if (op == "status") return@withTimeout if (access.accepts(key)) status(data.optString("seen")) else null
                         // Serialize handover with commands. An old tab cannot disconnect the new one.
                         if (!busy.tryAcquire()) reject("正在处理，请稍后重试")
                         try {
@@ -212,6 +250,10 @@ internal class PhoneRemote(private val app: ZmbyApp) {
                                 val browser = data.optBoolean("browser")
                                 if (session !== this@Connection || (!browser && !ready())) return@withContext null
                                 val token = access.pair(key, browser) ?: return@withContext null
+                                if (transfers.value !== transfer) {
+                                    transfer.attachPaired()
+                                    transfers.value = transfer
+                                }
                                 val agent = req.header("user-agent").orEmpty()
                                 phone.value = Phone(listOf("iPhone", "iPad", "Android").firstOrNull { it in agent } ?: "浏览器")
                                 // A scanner's “Open in browser” menu forwards the current URL.
@@ -221,6 +263,10 @@ internal class PhoneRemote(private val app: ZmbyApp) {
                             when (op) {
                                 "browserLink" -> json("browserToken" to access.browserLink())
                                 "disconnect" -> withContext(Dispatchers.Main) { checkActive(); disconnect(); json() }
+                                "settings", "saveSetting", "serverSettings", "saveServer", "saveWebDav", "libraries", "sources" -> {
+                                    if (!withContext(Dispatchers.Main) { ready() }) reject("请先回到电视上的 zmby")
+                                    preferences.handle(op, data)
+                                }
                                 "key" -> dispatchKey(data.getString("key"))
                                 "control" -> control(data)
                                 "play" -> library.play(data, ::launchVideo)
@@ -268,7 +314,7 @@ internal class PhoneRemote(private val app: ZmbyApp) {
             json()
         }
 
-        private suspend fun launchVideo(v: Version, tracks: TrackChoice) {
+        private suspend fun launchVideo(v: Version, tracks: TrackChoice, episode: Int?) {
             val ref = v.ref.withPlaybackProgress(app.recentProgress.value)
             // PlaybackActivity needs this exact cut's duration and chapters before PlaybackInfo returns.
             val item = app.library.itemJson(if (ref.item.seriesDisc != null) ref else ref.copy(item = ref.item.copy(mediaSources = listOf(v.source))))
@@ -276,12 +322,12 @@ internal class PhoneRemote(private val app: ZmbyApp) {
                 checkActive()
                 val activity = host ?: reject("请先回到电视上的 zmby")
                 if (!ready() || focused() != activity.window) reject("请先退出播放或关闭电视弹窗")
-                activity.startActivity(PlaybackActivity.intent(activity, ref.server, item, ref.item.resumeMs, v.source.id, tracks))
+                activity.startActivity(PlaybackActivity.intent(activity, ref.server, item, ref.item.resumeMs, v.source.id, tracks, episode = episode))
                 launching = true
             }
         }
 
-        private suspend fun status() = withContext(Dispatchers.Main) {
+        private suspend fun status(seen: String) = withContext(Dispatchers.Main) {
             val active = app.activePlayback
             val now = active?.let {
                 val sample = it.monitor.remoteSample()
@@ -290,7 +336,8 @@ internal class PhoneRemote(private val app: ZmbyApp) {
                     "seek" to (sample != null && sample.durationMs > 0 && noSeek != it.launchedAt),
                     "pause" to (sample != null && noPause != it.launchedAt))
             }
-            json("tv" to tv, "ready" to ready(), "current" to now)
+            if (destination?.optString("id") == seen) destination = null
+            json("tv" to tv, "ready" to ready(), "current" to now, "destination" to destination)
         }
 
         private suspend fun control(data: JSONObject) = withContext(Dispatchers.Main) {

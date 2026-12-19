@@ -145,7 +145,8 @@ internal class SeriesViewModel(private val app: ZmbyApp, server: String, seriesI
             work != null -> VersionQuery.Catalog(CatalogVersionLookup.Input(work, i.shown?.canonical, i.shown?.resources.orEmpty(), i.tick + i.retry, i.fallback,
                 manual = null, lookUp = i.settled,
                 directoryPending = i.data.pending > 0 || i.data.mapped.awaitingIdentity.isNotEmpty() || i.data.mapped.awaitingCatalog.isNotEmpty()))
-            i.shown != null && series != null -> VersionQuery.Server(ServerVersionLookup.Input(server, i.shown.item, series, i.settled, emptyMap(), null))
+            i.shown != null && series != null -> VersionQuery.Server(ServerVersionLookup.Input(server, i.shown.resources.firstOrNull()?.item ?: i.shown.item,
+                series, i.settled, emptyMap(), null, i.shown.resources.drop(1).map { it.item }))
             else -> VersionQuery.None
         }
     }.distinctUntilChanged()
@@ -176,13 +177,23 @@ internal class SeriesViewModel(private val app: ZmbyApp, server: String, seriesI
     /** Whether the shown episode has a version to play: the one thing about versions the page layout needs. */
     val hasPlayable: StateFlow<Boolean> get() = presenter.hasPlayable
 
+    fun refreshSeries() {
+        val before = pipeline.resourceRetry.value
+        episodeView.value.versions.refresh()
+        // Empty seasons and a still-loading presenter have no version callback yet.
+        if (pipeline.resourceRetry.value == before) refreshResources()
+    }
+
     /** 刷新 on the versions or a failed directory: lift cool-downs and drop cached answers for this series. */
     fun refreshResources() {
         val servers = targets.value
         servers.forEach(app.registry::retry)
-        (directoryWork.value ?: lookup.value)?.let { resourceLookup.invalidate(servers, it, fallback.value) }
+        app.library.invalidateSources(servers)
+        refresh(replace = true, force = true)
+        val work = directoryWork.value ?: lookup.value
+        if (work != null) resourceLookup.invalidate(servers, work, fallback.value)
+        else app.fanOut.invalidateSteps(servers)
         app.fanOut.invalidate(listOf("server-directory", itemId, null), listOf(server))
-        app.fanOut.invalidateSteps(servers)
         pipeline.state.value.serverSeasons.forEach { app.fanOut.invalidate(listOf("server-directory", itemId, it.id), listOf(server)) }
         pipeline.resourceRetry.value++
     }

@@ -106,6 +106,7 @@ class PlaybackActivity : ComponentActivity() {
     private val countdown = mutableStateOf<Int?>(null)
     /** 播放失败自动换源: the other versions in default order, and which were tried. */
     private var bluRayMenu: Boolean? = null
+    private var requestedEpisode: Int? = null
     private var alternates: List<Alternate> = emptyList()
     /** The same film or episode on other servers, as the screen matched it (观看进度回写). */
     private var copies: List<ServerItem> = emptyList()
@@ -159,6 +160,7 @@ class PlaybackActivity : ComponentActivity() {
             }
         }
         // After a recreation the player is already running; just wait for its result.
+        requestedEpisode = intent.getIntExtra(EXTRA_EPISODE, -1).takeIf { it >= 0 }
         bluRayMenu = intent.getBooleanExtra(EXTRA_BLURAY_MENU, false).takeIf { intent.hasExtra(EXTRA_BLURAY_MENU) }
         if (savedInstanceState?.getBoolean(KEY_LAUNCHED) == true) return
         server = intent.getStringExtra(EXTRA_SERVER).orEmpty()
@@ -249,6 +251,7 @@ class PlaybackActivity : ComponentActivity() {
         next.value = null
         // A new episode: its own versions are not known here, so nothing to fall back on.
         alternates = emptyList()
+        requestedEpisode = null
         bluRayMenu = null
         copies = emptyList()
         tried.clear()
@@ -377,7 +380,7 @@ class PlaybackActivity : ComponentActivity() {
                         comments = { danmu.await() },
                         config = danmuLayout,
                     ) else null,
-                    bluRayMenu = bluRayMenu,
+                    bluRayMenu = bluRayMenu, requestedEpisode = requestedEpisode,
                     preferredVersion = if (item.type == "Episode") carriedVersion else null,
                 )
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -402,7 +405,7 @@ class PlaybackActivity : ComponentActivity() {
                 skipper.cancel()
                 plan.cancel()
                 danmu?.cancel()
-                if (switchToNext(item, "无法获取播放地址")) return@launch
+                if (e !is app.zmby.playback.MappedPlaybackError && switchToNext(item, "无法获取播放地址")) return@launch
                 return@launch fail("无法获取播放地址：${e.userMessage()}")
             }
             carried = prepared.languages
@@ -570,7 +573,7 @@ class PlaybackActivity : ComponentActivity() {
             fail("播放器已返回，未确认开始播放")
             return
         }
-        if (playedItem != null && failedStart && switchToNext(playedItem, relayProblem ?: "播放器没能打开这个版本")) {
+        if (playedItem != null && failedStart && !active.prepared.mapped && switchToNext(playedItem, relayProblem ?: "播放器没能打开这个版本")) {
             app.appScope.launch { active.monitor.finish(result) }
             return
         }
@@ -709,6 +712,7 @@ class PlaybackActivity : ComponentActivity() {
         private const val EXTRA_ITEM = "item"
         internal const val RETURN_ITEM = "returned_episode"
         internal const val RETURN_SEASON = "returned_season"
+        private const val EXTRA_EPISODE = "requested_episode"
         private const val EXTRA_BLURAY_MENU = "bluray_menu"
         internal const val EXTRA_SERVER = "server"
         private const val EXTRA_START_MS = "start_ms"
@@ -735,8 +739,9 @@ class PlaybackActivity : ComponentActivity() {
         /** Long enough to read which version it switched to. */
         private const val SWITCH_NOTICE_MS = 1_800L
 
-        fun intent(context: Context, server: String, itemJson: String, startPositionMs: Long, mediaSourceId: String? = null, tracks: TrackChoice = TrackChoice(), alternatesToken: String? = null, bluRayMenu: Boolean? = null): Intent =
+        fun intent(context: Context, server: String, itemJson: String, startPositionMs: Long, mediaSourceId: String? = null, tracks: TrackChoice = TrackChoice(), alternatesToken: String? = null, bluRayMenu: Boolean? = null, episode: Int? = null): Intent =
             Intent(context, PlaybackActivity::class.java)
+                .apply { if (episode != null) putExtra(EXTRA_EPISODE, episode) }
                 .apply { if (bluRayMenu != null) putExtra(EXTRA_BLURAY_MENU, bluRayMenu) }
                 .putExtra(EXTRA_ALTERNATES, alternatesToken)
                 .putExtra(EXTRA_SERVER, server)
