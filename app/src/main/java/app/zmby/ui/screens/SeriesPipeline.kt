@@ -18,6 +18,8 @@ import app.zmby.data.ServerItem
 import app.zmby.data.SourceRules
 import app.zmby.media.episodeName
 import app.zmby.media.discEpisodes
+import app.zmby.playback.DiscEpisode
+import app.zmby.playback.DiscProgress
 import app.zmby.media.serverEpisodeSlots
 import app.zmby.data.withPlaybackProgress
 import app.zmby.emby.BaseItemDto
@@ -167,6 +169,7 @@ internal class SeriesPipeline(
     private val now: () -> Long = System::currentTimeMillis,
     /** Where merging, mapping and rows are worked out (a test dispatcher in tests). */
     private val compute: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.Default,
+    private val discRecords: StateFlow<Map<DiscEpisode, DiscProgress>> = MutableStateFlow(emptyMap()),
 ) {
     val tick = MutableStateFlow(0)
     val season = MutableStateFlow(-1)
@@ -205,7 +208,8 @@ internal class SeriesPipeline(
     private val serverSeasons = MutableStateFlow<List<BaseItemDto>>(emptyList())
     val serverLoading = MutableStateFlow(false)
     private val serverEpisodes = MutableStateFlow<List<BaseItemDto>>(emptyList())
-    private val anchor = MutableStateFlow<BaseItemDto?>(null)
+    private data class Anchor(val item: BaseItemDto, val clip: DiscEpisode?)
+    private val anchor = MutableStateFlow<Anchor?>(null)
     private val episodeError = MutableStateFlow<String?>(null)
     private val recoverable = MutableStateFlow<List<String>>(emptyList())
     private val directory = MutableStateFlow(SeriesDirectory())
@@ -249,10 +253,10 @@ internal class SeriesPipeline(
 
     private val metadataOrder = source.metadataOrder.distinctUntilChanged().stateIn(scope, SharingStarted.Eagerly, emptyList())
 
-    private val episodes: StateFlow<List<EpisodeRow>> = combine(canonical, directory, serverEpisodes, season, mapped, progress, metadataOrder, source.watchOrder) { args ->
+    private val episodes: StateFlow<List<EpisodeRow>> = combine(canonical, directory, serverEpisodes, season, mapped, progress, metadataOrder, source.watchOrder, discRecords) { args ->
         @Suppress("UNCHECKED_CAST")
         rows(args[0] as CatalogWork?, args[1] as SeriesDirectory, args[2] as List<BaseItemDto>, args[3] as Int, args[4] as EpisodeResources, args[5] as Map<String, UserItemData>,
-            args[6] as List<SourceRules.MetaSource>, args[7] as Map<String, Int>)
+            args[6] as List<SourceRules.MetaSource>, args[7] as Map<String, Int>).map { it.withDiscProgress(args[8] as Map<DiscEpisode, DiscProgress>) }
     }.flowOn(compute).stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     private fun rows(work: CatalogWork?, dir: SeriesDirectory, serverEps: List<BaseItemDto>, seasonNumber: Int, mapped: EpisodeResources, progress: Map<String, UserItemData>,
@@ -349,10 +353,15 @@ internal class SeriesPipeline(
             combine(tick, resourceRetry) { refresh, retry -> refresh to retry }.collectLatest {
                 if (anchorApplied.value || currentKey.value != null) return@collectLatest
                 try {
-                    val opened = episodeId?.let { source.storedItem(server, it) } ?: source.nextUp(server, seriesId)
+                    val resume = withContext(compute) {
+                        discRecords.value.values.filter { it.key.server == server && it.seriesId == seriesId &&
+                            (episodeId == null || episodeId == it.key.itemId) }.maxByOrNull { it.updatedAt }
+                            ?.takeIf { it.positionMs > 0 }
+                    }
+                    val opened = resume?.display() ?: episodeId?.let { source.storedItem(server, it) } ?: source.nextUp(server, seriesId)
                     if (!anchorApplied.value && currentKey.value == null) {
                         if (canonical.value == null) opened?.parentIndexNumber?.let { season.value = it }
-                        anchor.value = opened
+                        anchor.value = opened?.let { Anchor(it, resume?.key) }
                     }
                 } catch (e: CancellationException) { throw e } catch (e: Exception) {
                     ZLog.w("Series", "next up unavailable: ${e.javaClass.simpleName}")
@@ -487,7 +496,21 @@ internal class SeriesPipeline(
         scope.launch {
             combine(episodes, anchor, batches, mapped, allCatalog) { e, a, b, m, c -> AnchorInputs(e, a, b, m, c) }.collect { i ->
                 if (anchorApplied.value || currentKey.value != null) return@collect
-                val opened = i.anchor ?: i.batches.flatMap { it.episodes }.firstOrNull { it.server == server && it.item.id == episodeId }?.item ?: return@collect
+                val opened = i.anchor?.item ?: i.batches.flatMap { it.episodes }.firstOrNull { it.server == server && it.item.id == episodeId }?.item ?: return@collect
+                i.anchor?.clip?.let { key ->
+                    if (season.value != key.season) {
+                        season.value = key.season
+                        return@collect
+                    }
+                    val row = i.episodes.firstOrNull { row ->
+                        row.item.indexNumber == key.number && row.resources.any { ref ->
+                            DiscEpisode.of(ref.server, ref.item, key.number) == key
+                        }
+                    } ?: return@collect
+                    anchorApplied.value = true
+                    pick(row.key)
+                    return@collect
+                }
                 val disc = opened.seriesDisc ?: i.mapped.discs.firstOrNull { it.server == server && it.item.id == opened.id }?.item?.seriesDisc
                 if (disc != null) {
                     anchorApplied.value = true
@@ -516,7 +539,7 @@ internal class SeriesPipeline(
         val key get() = listOf(work?.ref, work?.ids, targets, tick, retry, fallback?.key, fallback?.item?.providerIds)
     }
     private data class IdentityInputs(val work: CatalogWork?, val batches: List<ResourceBatch>, val resourceRetry: Int, val identityRetry: Int)
-    private data class AnchorInputs(val episodes: List<EpisodeRow>, val anchor: BaseItemDto?, val batches: List<ResourceBatch>, val mapped: EpisodeResources, val catalog: List<CatalogEpisode>)
+    private data class AnchorInputs(val episodes: List<EpisodeRow>, val anchor: Anchor?, val batches: List<ResourceBatch>, val mapped: EpisodeResources, val catalog: List<CatalogEpisode>)
 
     companion object {
         /** How long the chosen season may take from the catalogue before the server's seasons are shown. */
@@ -562,6 +585,18 @@ private fun catalogSlot(ep: CatalogEpisode, resource: BaseItemDto?): String {
 
 private fun BaseItemDto.projectsOnto(ep: CatalogEpisode) =
     parentIndexNumber == ep.season && indexNumber == ep.number && discEpisodes != null
+
+/** Only the visible episode gets the clip clock. Keep the physical resources intact. */
+internal fun EpisodeRow.withDiscProgress(records: Map<DiscEpisode, DiscProgress>): EpisodeRow {
+    if (records.isEmpty() || item.groupedResource) return this
+    val newest = resources.mapNotNull { ref ->
+        DiscEpisode.of(ref.server, ref.item, item.indexNumber)?.let(records::get)
+    }.maxByOrNull { it.updatedAt } ?: return this
+    val existing = app.zmby.emby.embyTime(item.userData?.lastPlayedDate)
+    if (existing != null && existing > newest.updatedAt) return this
+    return copy(item = item.copy(userData = newest.data(), runTimeTicks = newest.durationMs?.let { app.zmby.emby.msToTicks(it) }),
+        discResume = newest.takeIf { it.positionMs > 0 })
+}
 
 /** Match the first episode as usual. Only project discs when catalogue numbering agrees.
  * Ordinary combined videos keep their single resumable row, including in a mixed season. */

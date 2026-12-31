@@ -449,11 +449,14 @@ internal class VersionPresenter(
         val cached = combine(app.store.playbackCopies((refs + confirmed).distinctBy { it.key }, confirmed), watching) { stored, resume ->
             stored + listOfNotNull(resume)
         }
-        combine(cached, app.recentProgress, app.sources.watchOrder,
-            app.settings.watchedPercent, combine(tick, seriesMemory) { _, prior -> prior }) { stored, local, order, percent, prior ->
+        val progress = combine(app.recentProgress, app.discProgress.records) { local, discs -> local to discs }
+        combine(cached, progress, app.sources.watchOrder,
+            app.settings.watchedPercent, combine(tick, seriesMemory) { _, prior -> prior }) { stored, (local, discs), order, percent, prior ->
             val memory = app.playbackMemory.latest(refs)
             val edition = app.playbackMemory.latestSeries(refs) ?: prior
-            EpisodeView(row, versions, sharedVersionProgress(versions, stored + row?.resources.orEmpty(), local, order, memory, percent, edition))
+            val merged = sharedVersionProgress(versions, stored + row?.resources.orEmpty(), local, order, memory, percent, edition,
+                row?.item?.indexNumber, discs)
+            EpisodeView(row, versions, merged)
         }
     }.flowOn(Dispatchers.Default).stateIn(scope, SharingStarted.Eagerly, EpisodeView(null, VersionsState(emptyList(), 0, null), VersionProgress(emptyList(), null)))
 

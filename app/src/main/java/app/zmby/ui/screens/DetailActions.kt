@@ -89,6 +89,24 @@ internal fun runAction(
     attempt()
 }
 
+internal fun discWatchedNotice(number: Int, played: Boolean) =
+    "第 $number 集已标记为${if (played) "已观看" else "未观看"} · 仅本机"
+
+@Composable
+internal fun DiscWatchedAction(key: app.zmby.playback.DiscEpisode, version: Version) {
+    val store = LocalContext.current.zmby.discProgress
+    val feedback = LocalActionFeedback.current
+    val scope = rememberCoroutineScope()
+    val records by store.records.collectAsStateWithLifecycle()
+    val played = records[key]?.played == true
+    ActionIconButton(Glyph.Check, actionTip(HeaderAction.Watched, played), onClick = {
+        scope.launch {
+            store.mark(key, version.item, version.source.id, !played)
+            feedback?.success(discWatchedNotice(key.number, !played))
+        }
+    }, on = played, busy = false, enabled = true, solidWhenOn = false, focusKey = "action:watched")
+}
+
 /** 观看标记 on the version that plays ([ref]); null when there is no server entry to mark. */
 @Composable
 internal fun WatchedAction(ref: ServerItem?, instances: List<ServerItem> = emptyList()) {

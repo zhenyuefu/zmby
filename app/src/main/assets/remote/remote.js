@@ -212,12 +212,13 @@ function trackTitle() {
     version.sub === version.off ? '关闭字幕' : version.subs.find(t => t.id === version.sub)?.title) || '跟随服务器'
 }
 function versions() {
-  return '<div class="hero"><strong>' + escape(movie.title) + '</strong>' + (origin === 'episodes' ? button('back',discsOnly() ? '选盘' : '选集') : '') + '</div>' +
+  return '<div class="hero"><strong>' + escape(join(movie.title,version.remaining)) + '</strong>' + (origin === 'episodes' ? button('back',discsOnly() ? '选盘' : '选集') : '') + '</div>' +
     '<h2>选择版本 · ' + movie.versions.length + '</h2>' + group(movie.versions.map((v,i) =>
       tile('version:' + i,v.quality,join(v.server,v.size),v.badges,v === version)).join('')) +
     group(tile('tracks','音轨与字幕','',trackTitle() + ' ›') +
       tile('danmu','弹幕','',(marks?.danmu === false ? '关闭' : version.danmu || '选择来源') + ' ›') +
       tile('marks','片头片尾','',marks ? clock(marks.intro.time) + ' / ' + clock(marks.credits.time) + ' ›' : '设置 ›')) +
+    (version.remaining ? '<p>点按下方按钮将复用' + escape(status.tv) + '本机进度续播（' + escape(version.remaining) + '）。若电视正在播放，需先退出当前播放。</p>' : '') +
     footer('play','在' + status.tv + '上播放')
 }
 function playbackButton() {

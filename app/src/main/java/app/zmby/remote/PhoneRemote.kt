@@ -15,6 +15,7 @@ import app.zmby.net.MiniHttpServer
 import app.zmby.playback.TrackChoice
 import app.zmby.ui.screens.Version
 import app.zmby.data.withPlaybackProgress
+import app.zmby.playback.DiscEpisode
 import java.net.InetAddress
 import java.util.UUID
 import java.util.concurrent.Semaphore
@@ -316,13 +317,17 @@ internal class PhoneRemote(private val app: ZmbyApp) {
 
         private suspend fun launchVideo(v: Version, tracks: TrackChoice, episode: Int?) {
             val ref = v.ref.withPlaybackProgress(app.recentProgress.value)
+            val selected = if (ref.item.seriesDisc != null) ref else ref.copy(item = ref.item.copy(mediaSources = listOf(v.source)))
+            val key = DiscEpisode.of(ref.server, selected.item, episode)
+            val startMs = if (key == null) ref.item.resumeMs else
+                app.discProgress.records.value[key]?.takeIf { it.sourceId == v.source.id }?.positionMs ?: 0L
             // PlaybackActivity needs this exact cut's duration and chapters before PlaybackInfo returns.
-            val item = app.library.itemJson(if (ref.item.seriesDisc != null) ref else ref.copy(item = ref.item.copy(mediaSources = listOf(v.source))))
+            val item = app.library.itemJson(selected)
             withContext(Dispatchers.Main) {
                 checkActive()
                 val activity = host ?: reject("请先回到电视上的 zmby")
                 if (!ready() || focused() != activity.window) reject("请先退出播放或关闭电视弹窗")
-                activity.startActivity(PlaybackActivity.intent(activity, ref.server, item, ref.item.resumeMs, v.source.id, tracks, episode = episode))
+                activity.startActivity(PlaybackActivity.intent(activity, ref.server, item, startMs, v.source.id, tracks, episode = episode))
                 launching = true
             }
         }

@@ -67,8 +67,9 @@ data class HomeServers(val watch: List<String>, val latest: List<String>, val or
  * failed server keeps its last rows; nothing is cleared.
  */
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-class HomeFeed(private val library: Library, private val fanOut: FanOut, private val store: LocalStore) {
-    val watching = WatchingFeed(library, fanOut, store)
+class HomeFeed(private val library: Library, private val fanOut: FanOut, private val store: LocalStore,
+    discProgress: app.zmby.playback.DiscProgressStore? = null) {
+    val watching = WatchingFeed(library, fanOut, store, discProgress)
 
     private val retryAfter = ConcurrentHashMap<String, Long>()
 

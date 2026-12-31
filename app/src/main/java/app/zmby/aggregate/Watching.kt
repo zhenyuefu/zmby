@@ -3,6 +3,7 @@ package app.zmby.aggregate
 import app.zmby.catalog.episodeProviderId
 import app.zmby.data.ServerItem
 import app.zmby.emby.BaseItemDto
+import app.zmby.playback.DiscProgress
 import app.zmby.store.EpisodeMappingRule
 import kotlinx.serialization.Serializable
 
@@ -26,6 +27,7 @@ data class WatchSource(
     val played: List<BaseItemDto> = emptyList(),
     val series: Map<String, BaseItemDto> = emptyMap(),
     val episodes: Map<String, List<BaseItemDto>> = emptyMap(),
+    val discProgress: List<DiscProgress> = emptyList(),
 )
 
 enum class WatchState {
@@ -63,6 +65,7 @@ data class WatchCard(
     val slot: Slot?,
     val airDate: String?,
     val bar: EpisodeBar?,
+    val discProgress: DiscProgress? = null,
 ) {
     /** Nothing part-watched to clear: 移除 hides it on this box until the work is played again. */
     val nextUpOnly: Boolean get() = resumePoints.isEmpty()
@@ -78,7 +81,7 @@ data class WatchCard(
 object WatchingMerge {
     private enum class Kind { Progress, Finished, Hint }
 
-    private class Event(val server: String, val order: Int, val item: BaseItemDto, val kind: Kind, val time: Long?, val slot: Slot?, val fromDirectory: Boolean = false) {
+    private class Event(val server: String, val order: Int, val item: BaseItemDto, val kind: Kind, val time: Long?, val slot: Slot?, val fromDirectory: Boolean = false, val disc: DiscProgress? = null) {
         val ref get() = ServerItem(server, item)
         val positionMs get() = item.resumeMs
     }
@@ -115,6 +118,7 @@ object WatchingMerge {
     fun resumeFor(cards: List<WatchCard>, confirmed: List<ServerItem>): ServerItem? {
         val keys = confirmed.mapTo(hashSetOf()) { it.key }
         return cards.firstNotNullOfOrNull { card ->
+            if (card.discProgress != null) return@firstNotNullOfOrNull null
             val target = card.target ?: return@firstNotNullOfOrNull null
             target.takeIf { card.state == WatchState.Resume && (target.key in keys || card.alternates.any { it.key in keys } ||
                 (!card.series && !card.key.startsWith("item:") && confirmed.any { MetadataIdentity.same(it.item, target.item) } &&
@@ -148,17 +152,31 @@ object WatchingMerge {
             return Slot(rule.targetSeason, e + rule.offset, item.rangeEnd?.plus(rule.offset))
         }
 
-        fun add(source: WatchSource, item: BaseItemDto, kind: Kind, fromDirectory: Boolean = false) {
+        // The server's one Played flag cannot identify which playlist was watched.
+        val localDiscs = sources.flatMap { it.discProgress }.groupBy { it.key.server to it.key.itemId }
+        fun add(source: WatchSource, item: BaseItemDto, kind: Kind, fromDirectory: Boolean = false, disc: DiscProgress? = null) {
+            val physical = disc == null && localDiscs[source.server to item.id]?.any { record ->
+                val key = record.key
+                (item.parentIndexNumber == null || item.parentIndexNumber == key.season) &&
+                    (item.indexNumber == null || item.indexNumber == key.first) && (item.rangeEnd == null || item.rangeEnd == key.last)
+            } == true
+            if (physical && !fromDirectory) return
             val type = item.type
             if (type == "Series" || type == "Season" || item.isFolder || item.seriesDisc != null) return
             val seriesId = item.seriesId?.takeIf { type == "Episode" }
             val slot = if (seriesId != null) slotOf(source, item) else null
             val node = if (seriesId != null) Node(source.server, seriesId, series = true) else Node(source.server, item.id, series = false)
             if (node !in ids) ids[node] = if (node.series) seriesIds(source, seriesId!!) else if (type == "Movie") externalIds(item) else emptyMap()
-            events.getOrPut(node) { mutableListOf() } += Event(source.server, source.order, item, kind, time(item.userData?.lastPlayedDate), slot, fromDirectory)
+            events.getOrPut(node) { mutableListOf() } += Event(source.server, source.order, item, if (physical) Kind.Hint else kind,
+                time(item.userData?.lastPlayedDate), slot, fromDirectory, disc)
         }
 
         for (source in sources) {
+            for (record in source.discProgress) {
+                if (record.key.server != source.server || record.seriesId == null) continue
+                if (record.positionMs > 0 || record.played)
+                    add(source, record.display(), if (record.played) Kind.Finished else Kind.Progress, disc = record)
+            }
             source.resume.filter { (it.userData?.playbackPositionTicks ?: 0) > 0 && it.userData?.played != true }.forEach { add(source, it, Kind.Progress) }
             source.played.filter { it.userData?.played == true }.forEach { add(source, it, Kind.Finished) }
             source.nextUp.forEach { add(source, it, Kind.Hint) }
@@ -196,10 +214,12 @@ object WatchingMerge {
             val timeline = if (owner == null) all else all.filter { it.server == owner }
             val directory = raw.asSequence().filter { it.fromDirectory && (owner == null || it.server == owner) }
                 .mapNotNull { it.slot }.toSortedSet()
+            // A local episode can fill exactly one segment of the real season directory.
+            if (directory.isNotEmpty()) directory.addAll(timeline.filter { it.disc != null }.mapNotNull { it.slot })
             val card = seriesCard(key, timeline, directory, series, orderOf, now) ?: return@mapNotNull null
             if (owner == null) card else card.copy(
                 servers = servers(all, orderOf),
-                resumePoints = all.filter { it.kind == Kind.Progress }.map { it.ref }.distinctBy { it.key },
+                resumePoints = if (card.discProgress != null) emptyList() else all.filter { it.kind == Kind.Progress && it.disc == null }.map { it.ref }.distinctBy { it.key },
             )
         }
         return cards
@@ -231,22 +251,23 @@ object WatchingMerge {
         val fromLists = all.filter { !it.fromDirectory }
         val latest = all.filter { it.kind != Kind.Hint }.maxWithOrNull(newest)
         val watched = all.filter { it.kind == Kind.Finished }.mapNotNull { it.slot }.toSet()
-        val resumePoints = all.filter { it.kind == Kind.Progress }.map { it.ref }.distinctBy { it.key }
+        val resumePoints = all.filter { it.kind == Kind.Progress && it.disc == null }.map { it.ref }.distinctBy { it.key }
         val servers = servers(all, orderOf)
         val preferred = latest?.server
         val activity = listOfNotNull(latest?.time, fromLists.mapNotNull { it.time }.maxOrNull(),
             series.mapNotNull { time(it.userData?.lastPlayedDate) }.maxOrNull()).maxOrNull()
 
-        fun resourceAt(slot: Slot): List<Event> = all.filter { it.slot == slot && it.item.locationType != "Virtual" }
+        fun resourceAt(slot: Slot): List<Event> = all.filter { it.disc == null && it.slot == slot && it.item.locationType != "Virtual" }
             .sortedWith(compareBy<Event> { it.server != preferred }.thenBy { it.order })
             .distinctBy { it.server }
 
         fun card(state: WatchState, current: Event, slot: Slot?, startMs: Long, progress: Float, airDate: String? = null, target: ServerItem? = current.ref): WatchCard {
-            val others = slot?.let { s -> resourceAt(s).filter { it.server != target?.server }.map { it.ref } }.orEmpty()
+            val others = slot?.takeIf { current.disc == null }?.let { s -> resourceAt(s).filter { it.server != target?.server }.map { it.ref } }.orEmpty()
             return WatchCard(
                 key = key, series = true, state = state, target = target, shown = current.ref, startMs = startMs, progress = progress,
                 lastActivity = activity, server = preferred ?: current.server, servers = servers, alternates = others,
-                resumePoints = resumePoints, slot = slot, airDate = airDate,
+                resumePoints = if (current.disc == null) resumePoints else emptyList(), slot = slot, airDate = airDate,
+                discProgress = current.disc?.takeIf { state == WatchState.Resume },
                 bar = bar(directory, watched, slot, if (state == WatchState.Resume) progress else 0f),
             )
         }
@@ -315,7 +336,7 @@ object WatchingMerge {
 
     /** The same record listed twice (Resume and the episode list): the newer copy. */
     private fun dedupe(events: List<Event>): List<Event> =
-        events.groupBy { Triple(it.server, it.item.id, it.kind) }.values.map { same ->
+        events.groupBy { Triple(it.server, it.disc?.key ?: it.item.id, it.kind) }.values.map { same ->
             // Played lists come without images; the episode list's copy has them.
             same.sortedWith(compareBy<Event> { it.fromDirectory != (it.kind == Kind.Finished) }).maxWith(compareBy(nullsFirst()) { it.time })
         }

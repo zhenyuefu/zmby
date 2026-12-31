@@ -30,6 +30,7 @@ import app.zmby.catalog.*
 import app.zmby.data.*
 import app.zmby.emby.BaseItemDto
 import app.zmby.media.*
+import app.zmby.playback.DiscEpisode
 import app.zmby.playback.TrackChoice
 import app.zmby.ui.*
 import app.zmby.ui.components.*
@@ -47,7 +48,8 @@ import kotlinx.coroutines.android.awaitFrame
 internal fun episodeSlot(season: Int?, number: Int?, fallback: String): String =
     if (season != null && number != null) "s$season:e$number" else "extra:$fallback"
 
-internal data class EpisodeRow(val key: String, val item: BaseItemDto, val image: String?, val canonical: CatalogEpisode? = null, val resources: List<ServerItem> = emptyList())
+internal data class EpisodeRow(val key: String, val item: BaseItemDto, val image: String?, val canonical: CatalogEpisode? = null, val resources: List<ServerItem> = emptyList(),
+    val discResume: app.zmby.playback.DiscProgress? = null)
 
 /** The original series layout is shared by server entries, provider search and cached metadata. */
 @Composable
@@ -135,7 +137,14 @@ fun SeriesScreen(nav: Nav, server: String, seriesId: String, episodeId: String? 
             val selected = selection.selected(view)
             pick(row.key)
             if (row.key == view.shown?.key && selected != null) playVersion(selected, selected.item.resumeMs, view.versions)
-            else row.resources.firstOrNull()?.let { play(context, it, row.item.resumeMs, episode = row.item.indexNumber, launch = player::launch) }
+            else {
+                val resume = row.discResume
+                val ref = if (resume == null) row.resources.firstOrNull() else row.resources.firstOrNull {
+                    it.server == resume.key.server && it.item.id == resume.key.itemId
+                }
+                if (ref != null) play(context, ref, row.item.resumeMs, resume?.sourceId,
+                    episode = row.item.indexNumber, launch = player::launch)
+            }
         }
     }
     if (s == null) {
@@ -732,7 +741,8 @@ private fun SeriesHeader(
         Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.CenterVertically) {
             val playItem = selected?.item
             val disc = multiEpisodeDisc(selected)
-            val resumeMs = playItem?.takeIf { disc == null }?.let { resumeMsOf(it) } ?: 0L
+            val localEpisode = selected?.let { DiscEpisode.of(it.server.id, it.item, current?.indexNumber) }
+            val resumeMs = playItem?.takeIf { disc == null || disc == DiscFormat.Iso && localEpisode != null }?.let { resumeMsOf(it) } ?: 0L
             val label = if (current != null && playItem != null) seriesActionLabel(current, playItem, disc, resumeMs) else availability ?: "暂无资源"
             GlassButton(label, { if(current != null && selected != null) onPlay(current,selected,resumeMs) else onRetry() },
                 Modifier.focusRequester(playButton), glyph = if (disc.supportsBluRayMenu()) Glyph.Disc else Glyph.Play, label = "seriesPlay:$initialFocusKey")
@@ -742,7 +752,8 @@ private fun SeriesHeader(
             // 预告片 first, only once found (ui-spec §2.23).
             if (fullTrailer != null) TrailerAction(trailer, fullTrailer)
             QuickPickAction(onQuickSelect)
-            if (current?.seriesDisc == null) WatchedAction(watchedRef, episodeCopies)
+            if (localEpisode != null) DiscWatchedAction(localEpisode, selected)
+            else if (current?.seriesDisc == null) WatchedAction(watchedRef, episodeCopies)
             FavoriteAction(ref, (listOf(ref) + seriesCopies).distinctBy { it.key })
             WatchlistAction(ref, seriesCopies)
             // 本地手动标记 of the episode the main button plays (or its whole season).
@@ -781,7 +792,9 @@ private fun multiEpisodeDisc(version: Version?): DiscFormat? {
 
 internal fun seriesActionLabel(current: BaseItemDto, item: BaseItemDto, disc: DiscFormat?, resumeMs: Long): String {
     val code = episodeCode(current)
-    if (disc == null) return seriesPlayLabel(code, resumeMs, remainingLabel(item))
+    if (disc == null || disc == DiscFormat.Iso && current.rangeEnd == null &&
+        current.indexNumber?.let { item.discEpisodes?.contains(it) } == true)
+        return seriesPlayLabel(code, resumeMs, remainingLabel(item))
     val action = if (disc.supportsBluRayMenu() && !(disc == DiscFormat.Iso && item.discEpisodes != null && current.rangeEnd == null)) "蓝光导航" else "播放"
     return listOfNotNull(action, code).joinToString(" ")
 }

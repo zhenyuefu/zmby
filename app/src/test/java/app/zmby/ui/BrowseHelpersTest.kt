@@ -1,9 +1,12 @@
 package app.zmby.ui
 
+import app.zmby.data.BrowseQuery
+import app.zmby.data.BrowseSort
 import app.zmby.data.ServerConfig
 import app.zmby.data.ServerStatus
 import app.zmby.emby.BaseItemDto
 import app.zmby.emby.UserItemData
+import app.zmby.ui.screens.BrowseState
 import app.zmby.ui.screens.browseCaption
 import app.zmby.ui.screens.letterOf
 import app.zmby.ui.screens.unwatchedBadge
@@ -13,6 +16,15 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class BrowseHelpersTest {
+    @Test fun `only changed sort direction or filters restart browsing`() {
+        val query = BrowseQuery(genres = setOf("剧情"))
+        val state = BrowseState(server = "mock", query = query)
+        assertEquals(false, state.needsRestartFor(query.copy()))
+        assertEquals(true, state.needsRestartFor(query.sortedBy(BrowseSort.Title)))
+        assertEquals(true, state.needsRestartFor(query.copy(descending = false)))
+        assertEquals(true, state.needsRestartFor(query.cleared()))
+    }
+
     @Test fun `series corners count unwatched episodes`() {
         assertEquals("5 集未看", unwatchedBadge(BaseItemDto("s", type = "Series", userData = UserItemData(unplayedItemCount = 5))))
         assertEquals("全部看完", unwatchedBadge(BaseItemDto("s", type = "Series", userData = UserItemData(played = true, unplayedItemCount = 0))))

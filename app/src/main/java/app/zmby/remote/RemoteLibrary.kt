@@ -10,6 +10,8 @@ import app.zmby.emby.BaseItemDto
 import app.zmby.emby.discEntries
 import app.zmby.emby.sourcesForDisc
 import app.zmby.media.*
+import app.zmby.playback.DiscEpisode
+import app.zmby.playback.WatchThreshold
 import app.zmby.playback.TrackChoice
 import app.zmby.playback.TrackPreference
 import app.zmby.search.PinyinCandidates
@@ -173,9 +175,7 @@ internal class RemoteLibrary(private val app: ZmbyApp) {
 
     private suspend fun versions(ref: ServerItem, current: app.zmby.emby.MediaSourceInfo? = null, slot: EpisodeSlot? = null): JSONObject = coroutineScope {
         val server = app.registry.get(ref.server)?.takeIf { it.enabled } ?: reject("来源已停用")
-        val item = if (current != null) ref.item else library.item(ref.server, ref.item.id).let {
-            it.withEpisodeNumbersFrom(ref.item).copy(seriesId = it.seriesId ?: ref.item.seriesId)
-        }
+        val item = if (current != null) ref.item else library.item(ref.server, ref.item.id).withEpisodeNumbersFrom(ref.item)
         require(item.isPlayable && item.id == ref.item.id)
         val own = async {
             if (current != null) listOf(current)
@@ -230,8 +230,12 @@ internal class RemoteLibrary(private val app: ZmbyApp) {
             !row.isExternal || player?.supportsExternal(source.subtitleStreams.first { it.index == row.embyIndex }.codec) != false
         }
         fun rows(list: List<TrackRow>) = JSONArray(list.map { json("id" to it.embyIndex, "title" to it.language, "detail" to it.format) })
+        val key = DiscEpisode.of(v.server.id, v.item.copy(mediaSources = listOf(source)), shownEpisode)
+        val record = key?.let { app.discProgress.records.value[it] }
+        val remaining = record?.takeIf { it.sourceId == source.id && it.positionMs > 0 && !it.played &&
+            !WatchThreshold.isWatched(it.positionMs, it.durationMs, prefs.watchedPercent.value) }?.let { remainingLabel(it.display()) }
         val quality = listOfNotNull(resolutionLabel(source) ?: source.container?.uppercase(), hdrBadge(source.videoStream))
-        return json("version" to versions.add(v), "server" to v.server.name, "size" to formatSize(source.size),
+        return json("version" to versions.add(v), "remaining" to remaining, "server" to v.server.name, "size" to formatSize(source.size),
             "quality" to quality.joinToString(" · ").ifBlank { "版本" }, "badges" to (versionBadges(source).filterNot { it in quality } +
                 listOfNotNull(v.item.rangeEnd?.let { "含第 ${v.item.episodeNumbers} 集" })).joinToString(" · "),
             "audios" to rows(audio), "subs" to rows(subs),

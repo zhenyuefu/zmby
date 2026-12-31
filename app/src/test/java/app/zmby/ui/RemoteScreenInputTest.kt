@@ -3,20 +3,28 @@ package app.zmby.ui
 import android.os.Looper
 import android.os.SystemClock
 import android.view.InputDevice
+import android.view.View.MeasureSpec
 import android.view.KeyEvent
 import android.view.KeyEvent.*
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.runtime.BroadcastFrameClock
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.Recomposer
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.unit.dp
 import app.zmby.aggregate.VersionMarks
@@ -26,6 +34,8 @@ import app.zmby.data.ServerStatus
 import app.zmby.emby.BaseItemDto
 import app.zmby.emby.MediaSourceInfo
 import app.zmby.search.Candidate
+import app.zmby.ui.components.Focusable
+import app.zmby.ui.screens.rememberBrowsePosition
 import app.zmby.ui.screens.KeyMode
 import app.zmby.ui.screens.SearchAside
 import app.zmby.ui.screens.ServerVersionCard
@@ -91,6 +101,68 @@ class RemoteScreenInputTest {
             activity.window.callback.dispatchKeyEvent(KeyEvent(down, time, action, key, 0, 0, 1, 0, 0, InputDevice.SOURCE_DPAD))
         }
         frame()
+    }
+
+    @Test fun browseBackRestoresDeepViewportAndRemoteFocusUntilGenerationChanges() {
+        val entry = NavEntry(1L, Route.Home)
+        var browsing by mutableStateOf(true)
+        var generation by mutableStateOf(1)
+        lateinit var grid: LazyGridState
+        lateinit var focused: MutableIntState
+        val poster = FocusRequester()
+        val detail = FocusRequester()
+        var opened = -1
+        val view = show {
+            val states = rememberSaveableStateHolder()
+            if (!browsing) {
+                Focusable({}, Modifier.size(100.dp).focusRequester(detail)) {}
+            } else states.SaveableStateProvider(entry.id) {
+                CompositionLocalProvider(LocalNavEntry provides entry) {
+                    val position = rememberBrowsePosition(generation)
+                    grid = position.first
+                    focused = position.second
+                    LazyVerticalGrid(GridCells.Fixed(6), Modifier.size(600.dp, 300.dp), state = grid) {
+                        items(150, key = { "$generation:$it" }) { i ->
+                            val target = if (i == 74) Modifier.focusRequester(poster) else Modifier
+                            Focusable({ opened = i }, target.size(100.dp), focusKey = "grid:mock:$i",
+                                onFocus = { focused.intValue = i }) {}
+                        }
+                    }
+                }
+            }
+        }
+        scope.launch { grid.scrollToItem(66, 17) }
+        frame()
+        assertTrue(poster.requestFocus())
+        frame()
+        assertEquals(74, focused.intValue)
+        browsing = false
+        frame()
+        assertTrue(detail.requestFocus())
+        frame()
+        entry.focus.beginRestore()
+        browsing = true
+        frame()
+        // Robolectric does not always perform the layout pass after swapping the content.
+        view.getChildAt(0).forceLayout()
+        view.forceLayout()
+        view.measure(
+            MeasureSpec.makeMeasureSpec(view.width, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(view.height, MeasureSpec.EXACTLY),
+        )
+        view.layout(0, 0, view.width, view.height)
+        frame()
+        assertTrue(entry.focus.restored)
+        assertEquals(66, grid.firstVisibleItemIndex)
+        assertEquals(17, grid.firstVisibleItemScrollOffset)
+        assertEquals(74, focused.intValue)
+        tap(KEYCODE_DPAD_CENTER, 500)
+        assertEquals(74, opened)
+        generation++
+        frame()
+        assertEquals(0, grid.firstVisibleItemIndex)
+        assertEquals(0, grid.firstVisibleItemScrollOffset)
+        assertEquals(0, focused.intValue)
     }
 
     @Test fun versionSelectionNeedsASeparateConfirmToPlay() {

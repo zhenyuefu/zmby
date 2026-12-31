@@ -25,6 +25,25 @@ class WatchingMergeTest {
             runTimeTicks = msToTicks(50 * 60_000L), premiereDate = premiere, providerIds = tmdb?.let { mapOf("Tmdb" to it) }.orEmpty(),
             userData = UserItemData(playbackPositionTicks = msToTicks(positionMin * 60_000), played = done, lastPlayedDate = played))
 
+    @Test fun singleClipResumeCannotMarkClearOrFillAllFiveEpisodesOfItsPhysicalDisc() {
+        val disc = ep("a", "s", 1, done = true).copy(indexNumberEnd = 5)
+        val key = app.zmby.playback.DiscEpisode("a", disc.id, 1, 1, 5, 3)
+        val current = app.zmby.playback.DiscProgress(key, "iso", "s", "mock", 2700000, 1620000, false, now)
+        val previous = current.copy(key = key.copy(number = 2), played = true, positionMs = 0, updatedAt = now - 1)
+        val a = WatchSource("a", 0, played = listOf(disc), discProgress = listOf(previous, current),
+            episodes = mapOf("s" to listOf(disc) + (1..5).map { ep("a", "s", it).copy(id = "single$it") }))
+        val card = WatchingMerge.merge(listOf(a), now = now).single()
+        assertEquals(Slot(1, 3), card.slot)
+        assertEquals(current, card.discProgress)
+        assertEquals(1620000L, card.startMs)
+        assertEquals(0.6f, card.progress)
+        assertEquals(1, card.bar?.watched)
+        assertTrue(card.resumePoints.isEmpty())
+        assertTrue(card.alternates.isEmpty())
+        assertNull(WatchingMerge.resumeFor(listOf(card), listOf(card.shown)))
+        assertTrue(WatchingMerge.merge(listOf(a), hidden = mapOf(card.key to now)).isEmpty())
+    }
+
     @Test fun discProgressDoesNotResumeOnASingleOrRepeatCoveredEpisodes() {
         val disc = ep("a", "s", 1, positionMin = 10).copy(indexNumberEnd = 4)
         val a = WatchSource("a", 0, resume = listOf(disc), series = mapOf("s" to series("s", "10")),

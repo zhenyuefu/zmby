@@ -299,6 +299,11 @@ class HomeViewModel(private val app: ZmbyApp) : ViewModel() {
         if (!busy.add(card.key)) return
         viewModelScope.launch {
             try {
+                card.discProgress?.let { record ->
+                    app.discProgress.mark(record.key, target.item, record.sourceId, true)
+                    onDone(null, 0)
+                    return@launch
+                }
                 val unsynced = app.setWatched(target, true, card.alternates)
                 ZLog.i("Home", "marked ${card.key} watched on ${1 + card.alternates.size} copies, $unsynced server(s) not reached")
                 onDone(null, unsynced)

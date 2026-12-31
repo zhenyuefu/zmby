@@ -32,13 +32,18 @@ data class RemoveOutcome(val failed: List<String>, val hidden: Boolean)
  * asks the servers and writes their answers; a failed server keeps its last lists.
  */
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-class WatchingFeed(private val library: Library, private val fanOut: FanOut, private val store: LocalStore) {
+class WatchingFeed(private val library: Library, private val fanOut: FanOut, private val store: LocalStore,
+    private val discProgress: app.zmby.playback.DiscProgressStore? = null) {
     fun cards(servers: List<String>, order: Map<String, Int>, includeDirectories: Boolean = true): Flow<List<WatchCard>> {
         val base = servers.flatMap { listOf(resumeKey(it), nextUpKey(it), playedKey(it), seriesKey(it)) }
-        return combine(store.listsFlow(base), store.reportedWatching(servers)) { lists, reports -> lists to reports }
-            .flatMapLatest { (lists, reports) ->
+        val records = discProgress?.records ?: kotlinx.coroutines.flow.flowOf(emptyMap())
+        return combine(store.listsFlow(base), store.reportedWatching(servers), records) { lists, reports, discs ->
+            Triple(lists, reports, discs.values.groupBy { it.key.server })
+        }
+            .flatMapLatest { (lists, reports, discs) ->
                 val byServer = reports.groupBy { it.server }
-                val watched = servers.associateWith { s -> (seriesIn(s, lists) + byServer[s].orEmpty().mapNotNull { it.item.seriesId }).distinct() }
+                val watched = servers.associateWith { s -> (seriesIn(s, lists) + byServer[s].orEmpty().mapNotNull { it.item.seriesId } +
+                    discs[s].orEmpty().filter { it.positionMs > 0 }.mapNotNull { it.seriesId }).distinct() }
                 val missing = watched.mapValues { (s, ids) ->
                     val identified = items(lists[seriesKey(s)]).filter { externalIds(it).isNotEmpty() }.mapTo(hashSetOf()) { it.id }
                     ids.filterNot { it in identified }
@@ -50,7 +55,7 @@ class WatchingFeed(private val library: Library, private val fanOut: FanOut, pri
                     fun watchedItems(list: CachedList?) = list?.items.orEmpty().map { it.withPlaybackProgress(local).item }
                     val sources = servers.map { s ->
                         WatchSource(
-                            server = s,
+                            server = s, discProgress = discs[s].orEmpty(),
                             order = order[s] ?: Int.MAX_VALUE,
                             resume = watchedItems(lists[resumeKey(s)]) + byServer[s].orEmpty().map { it.item },
                             nextUp = watchedItems(lists[nextUpKey(s)]),

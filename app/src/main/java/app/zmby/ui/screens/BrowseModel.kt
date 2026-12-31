@@ -51,6 +51,8 @@ data class BrowseState(
     /** The server has collections (电影 only): the library segments end with 合集. */
     val hasCollections: Boolean = false,
 ) {
+    internal fun needsRestartFor(q: BrowseQuery) = query != q
+
     /** 合集 is chosen: the grid lists the server's collections (BoxSet). */
     val collections: Boolean get() = libraryId == BrowseViewModel.COLLECTIONS
 }
@@ -134,6 +136,7 @@ class BrowseViewModel(private val app: ZmbyApp, private val types: String) : Vie
 
     fun setQuery(q: BrowseQuery) {
         val s = _state.value
+        if (!s.needsRestartFor(q)) return
         remember(s.server ?: return, s.libraryId, q)
         _state.update { it.copy(query = q) }
         restart()
@@ -175,7 +178,7 @@ class BrowseViewModel(private val app: ZmbyApp, private val types: String) : Vie
         if (s.server != server || s.libraryId != libraryId) return
         val q = found.apply(s.query)
         _state.update { it.copy(filters = found, query = q) }
-        if (q != s.query) restart()
+        if (s.needsRestartFor(q)) restart()
     }
 
     /** A sort the server did not keep (SortCheck) is not offered again here until the next probe. */

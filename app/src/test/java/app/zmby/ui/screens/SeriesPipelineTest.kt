@@ -89,10 +89,11 @@ class SeriesPipelineTest {
         val fallback = MutableStateFlow<ServerItem?>(null)
         val targets = MutableStateFlow(listOf("a"))
         val progress = MutableStateFlow<Map<String, UserItemData>>(emptyMap())
+        val discs = MutableStateFlow<Map<app.zmby.playback.DiscEpisode, app.zmby.playback.DiscProgress>>(emptyMap())
         // Not backgroundScope: advanceUntilIdle does not wait for background work.
         val work = CoroutineScope(SupervisorJob() + StandardTestDispatcher(scope.testScheduler))
         val pipeline = SeriesPipeline(work, "a", "show", episodeId, source, this.canonical, lookup, fallback, targets, progress,
-            now = { scope.testScheduler.currentTime }, compute = StandardTestDispatcher(scope.testScheduler))
+            now = { scope.testScheduler.currentTime }, compute = StandardTestDispatcher(scope.testScheduler), discRecords = discs)
         fun close() = work.cancel()
     }
 
@@ -287,6 +288,27 @@ class SeriesPipelineTest {
         assertEquals(listOf("second", "image", "single"), data.episodes.map { it.resources.single().item.id })
         assertTrue(data.mapped.unmatched.isEmpty())
         assertEquals(listOf("single"), data.mapped.matched.getValue("101").map { it.item.id })
+        h.close()
+    }
+
+    @Test fun openingSeriesRestoresDiscEpisodeThenKeepsFocusWhenItFinishes() = runTest {
+        val image = episode("disc", 1, 1).copy(indexNumberEnd = 5, path = "S01E01-E05.iso")
+        val fake = Fake().apply {
+            seasons = listOf(season("s1", 1))
+            episodes["s1"] = listOf(image)
+            next = image
+        }
+        val h = Harness(this, fake)
+        val key = requireNotNull(app.zmby.playback.DiscEpisode.of("a", image, 3))
+        val progress = app.zmby.playback.DiscProgress(key, "iso", "show", "mock", 2400000, 900000, false, 1000)
+        h.discs.value = mapOf(key to progress)
+        advanceUntilIdle()
+        assertEquals("s1:e3", h.pipeline.currentKey.value)
+        assertEquals(listOf(0L, 0L, 900000L, 0L, 0L), h.pipeline.state.value.episodes.map { it.item.resumeMs })
+        h.discs.value = mapOf(key to progress.copy(played = true, positionMs = 0))
+        advanceUntilIdle()
+        assertEquals("s1:e3", h.pipeline.currentKey.value)
+        assertEquals(listOf(3), h.pipeline.state.value.episodes.filter { it.item.userData?.played == true }.map { it.item.indexNumber })
         h.close()
     }
 

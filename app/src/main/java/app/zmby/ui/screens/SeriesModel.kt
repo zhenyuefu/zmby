@@ -118,7 +118,7 @@ internal class SeriesViewModel(private val app: ZmbyApp, server: String, seriesI
     private val fallback = detail.map { it?.ref }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val pipeline = SeriesPipeline(viewModelScope, server, seriesId, episodeId, AppSeriesSource(app, resourceLookup),
-        directoryWork, lookup, fallback, targets, app.recentProgress)
+        directoryWork, lookup, fallback, targets, app.recentProgress, discRecords = app.discProgress.records)
 
     val presentation = presentation(pipeline.seriesCopies)
 

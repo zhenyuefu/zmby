@@ -32,6 +32,30 @@ class PlaybackMemoryTest {
 
     @Before fun clear() { prefs.edit().clear().commit() }
 
+    @Test fun discCheckpointsCompletionAndManualMarksStayOnOneEpisodeAcrossRestart() = runTest {
+        val item = ref.item.copy(indexNumber = 1, indexNumberEnd = 5, parentIndexNumber = 1, seriesId = "show",
+            mediaSources = listOf(source.copy(container = "iso")))
+        fun open() = DiscProgressStore(prefs) { it() }
+        val store = open()
+        val key = requireNotNull(DiscEpisode.of(ref.server, item, 3))
+        val reporter = DiscReporter(store, key, item, "remux", 2_400_000, 90)
+        reporter.progress(720_000, true)
+        assertEquals(720_000L, open().records.value.getValue(key).positionMs)
+        reporter.finish(null, false)
+        assertEquals(720_000L, store.records.value.getValue(key).positionMs)
+        reporter.stopped(2_160_000)
+        assertTrue(open().records.value.getValue(key).played)
+        assertEquals(0L, store.records.value.getValue(key).positionMs)
+        val other = key.copy(server = "second")
+        store.mark(other, item, "remux", true)
+        store.mark(key, item, "remux", false)
+        assertFalse(open().records.value.getValue(key).played)
+        assertTrue(open().records.value.getValue(other).played)
+        assertFalse(prefs.all.toString().contains("private"))
+        store.removeServer("home")
+        assertEquals(setOf(other), open().records.value.keys)
+    }
+
     @Test fun persistsExactServerItemVersionAndTracksAcrossRecreationWithoutSavingUrls() {
         memory().remember(saved())
         val restored = memory()

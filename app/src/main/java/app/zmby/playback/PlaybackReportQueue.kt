@@ -74,8 +74,7 @@ internal class PlaybackReportQueue(
                     }
                     is Event.Finish -> {
                         event.snapshot?.let { session?.finished(it, event.positionMs, event.runtimeMs, event.watched) }
-                        event.positionMs?.let { reporter.stopped(it) }
-                        if (event.watched) reporter.markPlayed()
+                        reporter.finish(event.positionMs, event.watched)
                     }
                 }
             } catch (e: CancellationException) {

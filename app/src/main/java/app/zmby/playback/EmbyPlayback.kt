@@ -93,7 +93,7 @@ class EmbyPlaybackReporter(
 /** Everything needed to launch the player and report the playback afterwards. */
 data class PreparedPlayback(
     val launch: ZidooLaunchSpec,
-    val reporter: EmbyPlaybackReporter,
+    val reporter: PlaybackReporter,
     val startPositionMs: Long,
     val runtimeMs: Long?,
     /** Set when the video goes out as a local .strm with the chosen subtitle beside it; release it after playback. */
@@ -110,10 +110,17 @@ data class PreparedPlayback(
     val version: MediaSourceInfo? = null,
     val disc: DiscFormat? = null,
     val menu: Boolean = false,
+    val discEpisode: DiscEpisode? = null,
     val mapped: Boolean = false,
     val relaysRequiredHeaders: Boolean = false,
     val relayFailure: () -> String? = { null },
 )
+
+internal fun PreparedPlayback.monitorConfig(item: BaseItemDto): MonitorConfig {
+    // A range already identified as a disc must stay silent even if PlaybackInfo lost its format.
+    if (disc == null && item.discEpisodes != null) return MonitorConfig(multipleTitles = true)
+    return MonitorConfig.forDisc(disc, menu, item.groupedResource && discEpisode == null)
+}
 
 /** The user's track picks in Emby stream indexes; null = the server's default for this user. */
 data class TrackChoice(val audio: Int? = null, val subtitle: Int? = null)
@@ -138,6 +145,7 @@ class PlaybackPreparer(
     private val artwork: suspend (ServerSession, BaseItemDto) -> PlaybackImages = { _, _ -> PlaybackImages() },
     /** Whether a URL goes through the proxy (设置 › 网络); such a stream plays through [relay]. */
     private val proxied: (String) -> Boolean = { false },
+    private val discProgress: DiscProgressStore? = null,
     private val webDav: (String) -> WebDavMapping? = { null },
     private val line: (ServerSession) -> Pair<String, Long?>? = { null },
 ) {
@@ -262,14 +270,14 @@ class PlaybackPreparer(
         requestedEpisode: Int? = null,
         bluRayMenu: Boolean? = null,
     ): PreparedPlayback {
-        val startPositionMs = if (item.seriesDisc != null) 0L else WatchThreshold.startPosition(requestedStartMs, item.runtimeMs, watchedPercent)
-        if (startPositionMs != requestedStartMs && item.seriesDisc == null) {
+        val span = item.discEpisodes
+        val startPositionMs = if (item.seriesDisc != null || span != null) 0L else WatchThreshold.startPosition(requestedStartMs, item.runtimeMs, watchedPercent)
+        if (startPositionMs != requestedStartMs && !item.groupedResource) {
             ZLog.i(TAG, "resume ${requestedStartMs}ms is past $watchedPercent% of ${item.runtimeMs}ms; starting over")
         }
         // An immediate OK can arrive before the version panel loads. Ask Emby for that exact image.
         val requestedSource = mediaSourceId ?: item.mediaSources.firstOrNull { !it.loadingResource }?.id?.takeIf { item.seriesDisc != null }
         val mapping = withContext(Dispatchers.IO) { webDav(session.id)?.takeIf { it.enabled } }
-        val span = item.discEpisodes
         // Multi-title images never report a single-title play session. Avoid opening one for
         // a local ISO (some servers try to mount the entire image during IsPlayback=true).
         val localDisc = span != null && !caps.isMorePlay(session)
@@ -340,6 +348,7 @@ class PlaybackPreparer(
         val media = pointer ?: wrapper
         val directUrl = pointer?.url?.toString() ?: endpoint.url
         val disc = declared ?: pointer?.let { app.zmby.media.discPathFormat(it.url.encodedPath) } ?: inspected?.format
+            ?: app.zmby.media.discPathFormat(item.path).takeIf { span != null && playable.size == 1 && item.mediaSources.size <= 1 }
             ?: item.seriesDisc?.let { app.zmby.media.discPathFormat(item.path) ?: DiscFormat.BluRay }
         val multiDisc = item.groupedResource && disc != null
         val episode = requestedEpisode?.takeIf { span != null && it in span && disc == DiscFormat.Iso && bluRayMenu != true }
@@ -394,16 +403,17 @@ class PlaybackPreparer(
                     try {
                         val whole = reader.open()
                         if (episode != null && span != null) {
-                            clip = try { reader.episode(span.last - span.first + 1, episode - span.first) }
+                            val candidate = try { reader.episode(span.last - span.first + 1, episode - span.first) }
                             catch (e: kotlinx.coroutines.CancellationException) { throw e }
                             catch (_: Exception) { null }
-                        }
-                        val selected = clip
-                        when {
-                            selected != null -> {
-                                ZLog.i(TAG, "disc episode=$episode playlist=${selected.playlist} clip=${selected.stream}")
-                                reader.serve(selected.region, "m2ts")
+                            if (candidate != null) {
+                                val stream = reader.serve(candidate.region, "m2ts")
+                                clip = candidate
+                                ZLog.i(TAG, "disc episode=$episode playlist=${candidate.playlist} clip=${candidate.stream}")
+                                return@withContext stream
                             }
+                        }
+                        when {
                             dav == null -> requireNotNull(relayUrl)
                             else -> reader.serve(whole, if (iso) "iso" else dav.url.pathSegments.last().substringAfterLast('.', "bin"))
                         }
@@ -414,7 +424,13 @@ class PlaybackPreparer(
                         requireNotNull(relayUrl)
                     }
                 } else relayUrl ?: directUrl
-                val singleClip = clip != null
+                val selectedClip = clip
+                val singleClip = selectedClip != null
+                val key = if (singleClip) requireNotNull(DiscEpisode.of(session.id, item, episode)) else null
+                // A positive request asks to resume. Only a matching local record supplies the actual seek.
+                val seekMs = if (key != null && selectedClip != null && requestedStartMs > 0)
+                    discProgress?.records?.value?.get(key)?.resume(source.id, selectedClip.durationMs, watchedPercent) ?: 0L
+                else attemptStartMs
                 val useMenu = !singleClip && (menu || episode != null)
                 val display = if (singleClip) item.copy(indexNumber = episode, indexNumberEnd = null) else item
                 val viaIntent = subtitles == SubtitleDelivery.IntentExtras
@@ -446,7 +462,7 @@ class PlaybackPreparer(
                         url = local?.uri ?: url,
                         container = if (singleClip) "mp2t" else if (iso) "iso" else source.container,
                         title = display.displayTitle,
-                        startPositionMs = attemptStartMs,
+                        startPositionMs = seekMs,
                         loadingImageUrl = images.backdrop,
                         clearLogoUrl = images.logo,
                         subtitleSearchTitle = subtitleSearchTitle(display),
@@ -459,10 +475,12 @@ class PlaybackPreparer(
                         bluRayMenu = useMenu,
                     ),
                 )
-                val reporter = EmbyPlaybackReporter(client, session, item.id, source.id, info.playSessionId, runTimeTicks)
+                val reporter = if (key != null && selectedClip != null)
+                    DiscReporter(discProgress, key, item, source.id, selectedClip.durationMs, watchedPercent)
+                else EmbyPlaybackReporter(client, session, item.id, source.id, info.playSessionId, runTimeTicks)
                 val languages = TrackPreference.carried(source, tracks, audioLanguage, subtitleLanguage)
                 return PreparedPlayback(
-                    launch, reporter, attemptStartMs, runTimeTicks?.let(::ticksToMs), local, TrackLanguages(
+                    launch, reporter, seekMs, selectedClip?.durationMs ?: runTimeTicks?.let(::ticksToMs), local, TrackLanguages(
                         if (picked.audio == null && audioLanguage != TrackPreference.SERVER) audioLanguage else languages.audio,
                         if (picked.subtitle == null && subtitleLanguage != TrackPreference.SERVER) subtitleLanguage else languages.subtitle),
                     retryWithRelay = if (!relayed && relay != null) ({ resumeMs ->
@@ -473,7 +491,7 @@ class PlaybackPreparer(
                     releaseRelay = { file?.close(); relayUrl?.let { relay?.unregister(it) } },
                     selection = PlaybackSelection.capture(source, picked),
                     version = if (media != null) source.forDisplayCache() else source,
-                    disc = disc, menu = useMenu, mapped = dav != null,
+                    disc = disc, menu = useMenu, discEpisode = key, mapped = dav != null,
                     relaysRequiredHeaders = media?.requiresHeaders == true,
                     relayFailure = relayFailure::get,
                 )

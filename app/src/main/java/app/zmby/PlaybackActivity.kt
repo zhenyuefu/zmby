@@ -27,7 +27,7 @@ import kotlinx.coroutines.flow.first
 import app.zmby.data.ServerItem
 import app.zmby.emby.BaseItemDto
 import app.zmby.log.ZLog
-import app.zmby.playback.MonitorConfig
+import app.zmby.playback.monitorConfig
 import app.zmby.media.episodeCode
 import app.zmby.media.episodeName
 import app.zmby.playback.matchesPlaybackAttempt
@@ -458,7 +458,7 @@ class PlaybackActivity : ComponentActivity() {
                 ZidooIntents.genericIntent(prepared.launch)
             }
             val monitor = PlaybackMonitor(app.zidooStatus, prepared.reporter, prepared.startPositionMs, prepared.runtimeMs, percent,
-                config = MonitorConfig.forDisc(prepared.disc, prepared.menu, item.groupedResource), skipper = skipper,
+                config = prepared.monitorConfig(item), skipper = skipper,
                 acceptsStatus = { status -> matchesPlaybackAttempt(status, beforeLaunch, prepared.statusPaths) },
                 onStarted = {
                     prepared.selection?.let { selection ->
@@ -467,7 +467,7 @@ class PlaybackActivity : ComponentActivity() {
                         app.appScope.launch(Dispatchers.IO) { app.playbackMemory.remember(saved) }
                     }
                 },
-                session = app.playSessions.sink(playServer, item),
+                session = if (prepared.discEpisode == null) app.playSessions.sink(playServer, item) else null,
                 overlay = overlay,
                 reportScope = app.appScope,
                 nearEnd = {
@@ -580,6 +580,14 @@ class PlaybackActivity : ComponentActivity() {
         // Reporting runs in the app scope so it completes even if this screen goes away.
         val completed = active.monitor.outcome(result)
         val outcome = app.appScope.async { active.monitor.finish(result) }
+        // A clip's only destination is its local reporter. The physical id addresses the entire disc.
+        if (active.prepared.discEpisode != null) {
+            lifecycleScope.launch {
+                outcome.await()
+                if (relayProblem != null) fail(relayProblem) else finish()
+            }
+            return
+        }
         val item = current
         val playedServer = server
         val playedVersion = active.prepared.version

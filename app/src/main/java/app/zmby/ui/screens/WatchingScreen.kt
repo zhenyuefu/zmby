@@ -43,12 +43,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.Text
+import app.zmby.data.ServerItem
 import app.zmby.aggregate.EpisodeBar
 import app.zmby.aggregate.WatchCard
 import app.zmby.aggregate.WatchState
 import app.zmby.aggregate.WatchingMerge
 import app.zmby.media.formatDuration
 import app.zmby.media.workTitleOf
+import app.zmby.playback.DiscEpisode
+import app.zmby.playback.TrackChoice
 import app.zmby.playback.WatchThreshold
 import app.zmby.playback.resolveRememberedPlayback
 import app.zmby.ui.LocalNavEntry
@@ -192,6 +195,7 @@ internal fun WatchingMenuHost(card: WatchCard?, nav: Nav, vm: HomeViewModel, onC
     fun markWatched() {
         vm.markWatched(card) { error, unsynced ->
             if (error != null) feedback?.failure(error) { markWatched() }
+            else if (card.discProgress != null) feedback?.success(discWatchedNotice(card.discProgress.key.number, true))
             else feedback?.success(watchedNotice(
                 card.target?.item?.indexNumber.takeIf { card.target?.item?.type == "Episode" },
                 played = true,
@@ -254,7 +258,7 @@ private fun WatchingCard(card: WatchCard, title: String, now: Long, onClick: () 
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    if (card.shown.item.rangeEnd != null && card.shown.item.mediaSources.any(::isDiscImage)) {
+                    if (card.discProgress != null || card.shown.item.rangeEnd != null && card.shown.item.mediaSources.any(::isDiscImage)) {
                         Icon(Glyph.Disc, size = 22.dp)
                         Text("多集原盘", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                     } else Icon(Glyph.Play, size = 22.dp)
@@ -345,6 +349,28 @@ internal fun rememberWatchingPlayback(nav: Nav): (WatchCard) -> Unit {
             opening = true
             scope.launch {
                 try {
+                    card.discProgress?.let { record ->
+                        val key = record.key
+                        val item = try {
+                            if (app.registry.get(key.server)?.enabled != true) return@launch nav.open(card.shown)
+                            val full = app.library.item(key.server, key.itemId)
+                            val sources = if (full.mediaSources.any { it.id == record.sourceId }) full.mediaSources
+                                else app.library.displaySources(key.server, full)
+                            val physical = full.copy(mediaSources = sources, parentIndexNumber = full.parentIndexNumber ?: key.season,
+                                indexNumber = full.indexNumber ?: key.first, indexNumberEnd = full.indexNumberEnd ?: key.last,
+                                seriesId = full.seriesId ?: record.seriesId, seriesName = full.seriesName ?: record.seriesName)
+                            physical.takeIf { it.seriesId == record.seriesId && DiscEpisode.of(key.server, it, key.number) == key }
+                        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                        catch (_: Exception) { null }
+                        val source = item?.mediaSources?.firstOrNull { it.id == record.sourceId }
+                        if (item == null || source == null || app.discProgress.records.value[key] != record) nav.open(card.shown)
+                        else {
+                            val ref = ServerItem(key.server, item)
+                            play(context, ref, record.positionMs, source.id, app.playbackMemory.tracksFor(ref, source) ?: TrackChoice(),
+                                episode = key.number)
+                        }
+                        return@launch
+                    }
                     val candidates = (listOfNotNull(card.target) + card.alternates).distinctBy { it.key }
                     val saved = if (card.target != null) app.playbackMemory.latest(candidates) else null
                     val restored = resolveRememberedPlayback(saved, candidates,
@@ -367,7 +393,7 @@ private fun episodeLabel(card: WatchCard): String? = card.slot?.let { "第 ${it.
 
 /** 「1 小时前 · 朋友的服 · 2 台」. */
 private fun whereLine(card: WatchCard, now: Long, server: String?): String =
-    listOfNotNull(card.lastActivity?.let { activityLabel(it, now) } ?: "观看时间未知", server, if (card.servers.size > 1) "${card.servers.size} 台" else null).joinToString(" · ")
+    listOfNotNull(card.lastActivity?.let { activityLabel(it, now) } ?: "观看时间未知", server, if (card.discProgress != null) "本机进度" else if (card.servers.size > 1) "${card.servers.size} 台" else null).joinToString(" · ")
 
 /** The page's state line: 剩余 for films, the episode and 剩余 for series, 下一集 and 等待更新. */
 private fun stateLine(card: WatchCard): String {

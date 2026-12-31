@@ -100,6 +100,8 @@ class ZmbyApp : Application(), ImageLoaderFactory {
         private set
     lateinit var preparer: PlaybackPreparer
         private set
+    lateinit var discProgress: app.zmby.playback.DiscProgressStore
+        private set
     lateinit var playbackMemory: app.zmby.playback.PlaybackMemory
         private set
     lateinit var playbackArtwork: app.zmby.playback.PlaybackArtworkResolver
@@ -261,6 +263,7 @@ class ZmbyApp : Application(), ImageLoaderFactory {
     @OptIn(coil.annotation.ExperimentalCoilApi::class)
     private suspend fun init() {
         settings = Settings(this)
+        discProgress = app.zmby.playback.DiscProgressStore(getSharedPreferences("disc_progress", Context.MODE_PRIVATE))
         playbackMemory = app.zmby.playback.PlaybackMemory(getSharedPreferences("playback_memory", Context.MODE_PRIVATE))
         activeImageCacheMb = settings.imageCacheMb.value
         ZLog.i(TAG, "start ${BuildConfigCompat.versionName(this)} on ${Build.MODEL} (API ${Build.VERSION.SDK_INT})")
@@ -355,7 +358,7 @@ class ZmbyApp : Application(), ImageLoaderFactory {
         playbackArtwork = app.zmby.playback.PlaybackArtworkResolver(catalog::cached,
             { server, id -> store.detail(server, id)?.item }, { library.backdrop(it) }, { library.logo(it) }, artworkServer::cached)
         preparer = PlaybackPreparer(emby, StreamProbe(http, emby.clientInfo.userAgent), capsStore, relay, localStrm,
-            webDav = webDav::read,
+            webDav = webDav::read, discProgress = discProgress,
             artwork = { session, item -> playbackArtwork.resolve(session.id, item) }, proxied = proxyRoutes::proxies,
             line = { session -> registry.get(session.id)?.takeIf { it.session == session }?.let { it.config.lineId to it.latencyMs } })
         // Server answers also kept in Room for their freshness (统一数据层 ①③), per server login.
@@ -363,10 +366,10 @@ class ZmbyApp : Application(), ImageLoaderFactory {
         fanOut = FanOut(registry, cacheContext = { registry.session(it) }, results = results,
             login = { id -> registry.session(id)?.let { "${it.userId}@${it.baseUrl}" } }, json = emby.json)
         appScope.launch(Dispatchers.IO) { runCatching { results.prune(STORED_ANSWERS_MS) } }
-        home = HomeFeed(library, fanOut, store)
+        home = HomeFeed(library, fanOut, store, discProgress)
         versions = VersionFinder(library, fanOut)
         search = AggregateSearch(library, fanOut)
-        library.onRemoved = { id -> appScope.launch(Dispatchers.IO) { store.deleteServer(id) } }
+        library.onRemoved = { id -> appScope.launch(Dispatchers.IO) { discProgress.removeServer(id); store.deleteServer(id) } }
         sources = DataSources(registry, persist = { store.sources.upsertSources(it) }, providerKey = { p ->
             if (p == SegmentProvider.PublicMetaDB) settings.publicMetaDbKey.value else null
         })

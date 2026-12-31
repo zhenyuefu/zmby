@@ -8,6 +8,10 @@ import app.zmby.emby.BaseItemDto
 import app.zmby.emby.MediaSourceInfo
 import app.zmby.emby.UserItemData
 import app.zmby.emby.msToTicks
+import app.zmby.playback.DiscEpisode
+import app.zmby.playback.DiscProgress
+import app.zmby.ui.screens.EpisodeRow
+import app.zmby.ui.screens.withDiscProgress
 import app.zmby.playback.PlaybackSelection
 import app.zmby.playback.SavedPlayback
 import app.zmby.playback.TrackChoice
@@ -60,6 +64,40 @@ class VersionProgressTest {
         assertEquals(true, merged.of(disc).item.userData?.played)
         assertEquals(0, state.alternatesTo(single).size)
         assertEquals(0, state.alternatesTo(disc).size)
+    }
+
+    @Test fun fiveEpisodeIsoShowsOnlyTheSelectedClipEvenWhenEmbyMarksThePhysicalItemPlayed() {
+        val source = MediaSourceInfo("iso", container = "iso")
+        val physical = BaseItemDto("disc", type = "Episode", parentIndexNumber = 1, indexNumber = 1, indexNumberEnd = 5,
+            mediaSources = listOf(source), userData = UserItemData(played = true), runTimeTicks = runtime)
+        val listing = physical.copy(seriesId = "series", seriesName = "mock")
+        val itemFromDetail = physical.copy(indexNumberEnd = null).withEpisodeNumbersFrom(listing)
+        assertEquals("series", itemFromDetail.seriesId)
+        assertEquals(5, itemFromDetail.rangeEnd)
+        val disc = Version(server("a", 0), itemFromDetail, source)
+        val single = version("b", "independent")
+        val versions = listOf(single, disc)
+        val state = VersionsState(versions.map { app.zmby.ui.screens.VersionGroup(it.server, listOf(it), "") }, 0, single, ordered = versions)
+        val key = requireNotNull(DiscEpisode.of("a", physical, 3))
+        val record = DiscProgress(key, source.id, "series", "mock", 2_700_000L, 1_620_000L, false, 100)
+        val records = mapOf(key to record)
+        for (n in 1..5) {
+            val row = EpisodeRow("s1:e$n", physical.copy(indexNumber = n, indexNumberEnd = null, userData = null),
+                null, resources = listOf(disc.ref)).withDiscProgress(records)
+            val merged = app.zmby.ui.screens.sharedVersionProgress(state, emptyList(), emptyMap(), mapOf("a" to 0, "b" to 1),
+                null, 90, episode = n, discRecords = records)
+            val item = merged.of(disc).item
+            assertEquals(if (n == 3) 1_620_000L else 0L, item.resumeMs)
+            assertEquals(item.resumeMs, row.item.resumeMs)
+            assertEquals(false, item.userData?.played == true)
+            assertEquals(0L, merged.of(single).item.resumeMs)
+            assertEquals(5, item.rangeEnd)
+            if (n == 3) {
+                assertEquals(disc.key, merged.default?.key)
+                assertEquals("继续 S1 E3 · 剩余 18 分钟",
+                    app.zmby.ui.screens.seriesActionLabel(row.item, item, app.zmby.media.DiscFormat.Iso, item.resumeMs))
+            }
+        }
     }
 
     @Test fun previewOnlyChangesTheSummaryUntilAVersionIsPicked() {

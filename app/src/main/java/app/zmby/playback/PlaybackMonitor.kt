@@ -18,6 +18,10 @@ interface PlaybackReporter {
     suspend fun stopped(positionMs: Long)
     /** Marks the item played explicitly (the watch threshold was passed). */
     suspend fun markPlayed() {}
+    suspend fun finish(positionMs: Long?, watched: Boolean) {
+        positionMs?.let { stopped(it) }
+        if (watched) markPlayed()
+    }
 }
 
 /**

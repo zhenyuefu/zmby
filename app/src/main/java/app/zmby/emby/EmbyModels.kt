@@ -121,6 +121,7 @@ data class BaseItemDto(
             (indexNumber != null && indexNumber != listing.indexNumber) ||
             (parentIndexNumber != null && listing.parentIndexNumber != null && parentIndexNumber != listing.parentIndexNumber)) return this
         return copy(parentIndexNumber = parentIndexNumber ?: listing.parentIndexNumber,
+            seriesId = seriesId ?: listing.seriesId, seriesName = seriesName ?: listing.seriesName,
             indexNumber = indexNumber ?: listing.indexNumber, indexNumberEnd = indexNumberEnd ?: listing.rangeEnd)
     }
 

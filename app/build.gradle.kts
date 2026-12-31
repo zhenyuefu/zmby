@@ -27,8 +27,8 @@ android {
         // Zidoo Z9X 8K runs Android 11 (API 30).
         minSdk = 28
         targetSdk = 30
-        versionCode = 30
-        versionName = "1.2.1"
+        versionCode = 31
+        versionName = "1.2.2"
     }
 
     signingConfigs {

@@ -1,5 +1,10 @@
 package app.zmby.playback
 
+import android.app.Application
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import app.zmby.zidoo.PlayerStatusSource
+import app.zmby.zidoo.ZidooResult
 import app.zmby.data.MemoryCapsStore
 import app.zmby.data.WebDavMapping
 import app.zmby.emby.BaseItemDto
@@ -21,6 +26,8 @@ import java.nio.ByteOrder
 import org.junit.Assert.*
 import org.junit.Test
 
+@org.junit.runner.RunWith(org.robolectric.RobolectricTestRunner::class)
+@org.robolectric.annotation.Config(sdk = [30], application = Application::class)
 class DiscPlaylistTest {
     private val bytes = ByteArray(512 * 2048)
     private fun block(number: Int) = ByteBuffer.wrap(bytes, number * 2048, 2048).slice().order(ByteOrder.LITTLE_ENDIAN)
@@ -101,24 +108,66 @@ class DiscPlaylistTest {
             val http = OkHttpClient()
             val emby = EmbyClient(http, ClientInfo(device = "test", deviceId = "device", version = "1"))
             val session = ServerSession("http://127.0.0.1:1", "user", "unused", id = "owner")
-            val preparer = PlaybackPreparer(emby, StreamProbe(http, "test"), MemoryCapsStore(),
+            val prefs = ApplicationProvider.getApplicationContext<Application>().getSharedPreferences("disc", Context.MODE_PRIVATE)
+            val store = DiscProgressStore(prefs) { it() }
+            val preparer = PlaybackPreparer(emby, StreamProbe(http, "test"), MemoryCapsStore(), discProgress = store,
                 webDav = { WebDavMapping.create("/media", nas.url("/tv/").toString(), "", "", true) })
             val source = MediaSourceInfo("physical", path = "/media/second.iso", container = "iso")
             val item = BaseItemDto(id = "disc", type = "Episode", parentIndexNumber = 1, indexNumber = 6,
-                indexNumberEnd = 7, mediaSources = listOf(source))
+                indexNumberEnd = 7, runTimeTicks = app.zmby.emby.msToTicks(5_000_000L), mediaSources = listOf(source))
             val play = preparer.prepare(session, item, 1234L, source.id, requestedEpisode = 7)
             try {
                 assertEquals(0L, play.startPositionMs)
                 assertFalse(play.menu)
+                assertEquals(2_499_000L, play.runtimeMs)
+                assertEquals(7, play.discEpisode?.number)
+                val player = object : PlayerStatusSource {
+                    override suspend fun status() = null
+                    override suspend fun seekTo(positionMs: Long) = false
+                }
+                val monitor = PlaybackMonitor(player, play.reporter, 0L, play.runtimeMs,
+                    config = play.monitorConfig(item), reportScope = this)
+                monitor.finish(ZidooResult(820_000, 2_499_000, "user"))
+                val saved = DiscProgressStore(prefs).records.value.values.single()
+                assertEquals(820_000L, saved.positionMs)
+                assertEquals(play.discEpisode, saved.key)
+                assertEquals(0L, saved.resume("other", 2_499_000L, 90))
+                assertEquals(0L, saved.resume(source.id, 2_400_000L, 90))
                 assertTrue(play.launch.uri.endsWith(".m2ts"))
                 val req = Request.Builder().url(play.launch.uri).header("Range", "bytes=4-5").build()
                 http.newCall(req).execute().use { assertArrayEquals(byteArrayOf(71, 79), it.body!!.bytes()) }
             } finally { play.releaseRelay() }
-            val menu = preparer.prepare(session, item, 0L, source.id, bluRayMenu = true, requestedEpisode = 7)
+            val resume = preparer.prepare(session, item, 820_000L, source.id, requestedEpisode = 7)
             try {
+                assertEquals(820_000, resume.launch.extras[ZidooPlayer.EXTRA_POSITION])
+                assertEquals(820_000L, resume.startPositionMs)
+            } finally { resume.releaseRelay() }
+            for ((number, position) in listOf(6 to 820_000L, 7 to 0L)) {
+                val fresh = preparer.prepare(session, item, position, source.id, requestedEpisode = number)
+                try { assertEquals(0L, fresh.startPositionMs) } finally { fresh.releaseRelay() }
+            }
+            val menu = preparer.prepare(session, item, 820_000L, source.id, bluRayMenu = true, requestedEpisode = 7)
+            try {
+                assertTrue(menu.monitorConfig(item).multipleTitles)
+                assertNull(menu.discEpisode)
+                assertEquals(0L, menu.startPositionMs)
                 assertTrue(menu.launch.uri.endsWith(".iso"))
                 assertEquals(true, menu.launch.extras[ZidooPlayer.EXTRA_BLURAY_MENU])
             } finally { menu.releaseRelay() }
+            block(390).put(0, 0) // broken MPLS, automatic fallback must ignore the saved position too
+            val fallback = preparer.prepare(session, item, 820_000L, source.id, requestedEpisode = 7)
+            try {
+                assertTrue(fallback.menu)
+                assertTrue(fallback.monitorConfig(item).multipleTitles)
+                assertNull(fallback.discEpisode)
+                assertEquals(0L, fallback.startPositionMs)
+            } finally { fallback.releaseRelay() }
+            assertEquals(820_000L, store.records.value.values.single().positionMs)
+            play.reporter.finish(2_499_000, true)
+            val completed = DiscProgressStore(prefs).records.value.values.single()
+            assertEquals(7, completed.key.number)
+            assertTrue(completed.played)
+            assertEquals(0L, completed.positionMs)
         }
     }
 

@@ -34,6 +34,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -111,6 +113,13 @@ private val POSTER = 240.dp
 /** Browse.dc.html: 6 × 240 posters with 52 between them, from x 80; the scrollbar sits at x 1830. */
 private val GRID_WIDTH = 80.dp + POSTER * COLUMNS + 52.dp * (COLUMNS - 1) + 30.dp
 
+// The navigation entry saves both values while details are on top. A new result set
+// needs fresh state even if the query changed while BrowseScreen was off screen.
+@Composable
+internal fun rememberBrowsePosition(generation: Int) = key(generation) {
+    rememberLazyGridState() to rememberSaveable { mutableIntStateOf(0) }
+}
+
 /**
  * 电影 / 剧集 (ui-spec §2.8, Browse · BrowseSeries): the page name with the library's count and the
  * search pill; a two-row toolbar (server and library segments, then sort, direction, 筛选 with its
@@ -142,7 +151,7 @@ internal fun BrowseScreen(nav: Nav, types: String, target: BrowseTarget?, search
             onTargetUsed()
         }
     }
-    val grid = rememberLazyGridState()
+    val (grid, focused) = rememberBrowsePosition(st.generation)
     val scope = rememberCoroutineScope()
     var panel by remember { mutableStateOf<String?>(null) }
     // Closing a panel puts focus back on the button that opened it.
@@ -161,15 +170,10 @@ internal fun BrowseScreen(nav: Nav, types: String, target: BrowseTarget?, search
     }
     // The slot the remote is on, and where a jump wants focus to land. [focused] and [lastMove] change
     // with every move: only the scrollbar and the letter rail read them, not the page (R5).
-    val focused = remember { mutableIntStateOf(0) }
-    var focusTarget by remember { mutableStateOf<Int?>(null) }
+    var focusTarget by remember(st.generation) { mutableStateOf<Int?>(null) }
     val lastMove = remember { mutableLongStateOf(0L) }
     var held by remember { mutableStateOf(false) }
 
-    LaunchedEffect(st.generation) {
-        if (grid.firstVisibleItemIndex > 0) grid.scrollToItem(0)
-        focused.intValue = 0
-    }
     // Pages for the slots in view (and the next page), not every slot passed while scrolling fast.
     LaunchedEffect(grid, st.generation) {
         snapshotFlow { grid.layoutInfo.visibleItemsInfo.let { v -> (v.firstOrNull()?.index ?: 0) to (v.lastOrNull()?.index ?: 0) } }
